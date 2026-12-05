@@ -23,6 +23,7 @@ from core.providers.diskwala_provider import (
     DEFAULT_DISKWALA_AES_KEY_HEX,
     DiskWalaProvider,
     _decrypt_diskwala_response,
+    _extract_webapp_init_data,
     clear_diskwala_token_cache,
     extract_diskwala_id,
     is_diskwala_url,
@@ -173,7 +174,7 @@ async def test_token_caching_and_401_invalidation_retry_plus_status_polling(
         assert request.headers.get("x-bot-id") == "diskwala"
         assert request.headers.get("origin") == "https://miniapp.diskwala.net"
 
-        if request.method == "POST" and request.url.path.endswith("/download/d"):
+        if request.method == "POST" and request.url.path.endswith("/download1"):
             post_attempts += 1
             if post_attempts == 1:
                 return httpx.Response(401, json={"ok": False, "error": "expired"})
@@ -182,7 +183,7 @@ async def test_token_caching_and_401_invalidation_retry_plus_status_polling(
                 json=_encrypt_diskwala_payload({"ok": True}, DEFAULT_DISKWALA_AES_KEY_HEX),
             )
 
-        if request.method == "GET" and request.url.path.endswith("/status"):
+        if request.method == "GET" and request.url.path.endswith("/status1"):
             status_polls += 1
             if status_polls == 1:
                 return httpx.Response(
@@ -399,3 +400,85 @@ async def test_diskwala_streaming_download_progress_and_part_cleanup(
 
     proxied = DiskWalaProvider(proxy_url="socks5://user:topsecret@127.0.0.1:40000")
     await proxied.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tgwebappdata_percent_encoding_non_ascii_and_status1_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-ASCII characters inside tgWebAppData are preserved as percent-encoded ASCII
+    webview_url = (
+        "https://miniapp.diskwala.net/#tgWebAppData="
+        "user%3D%7B%22first_name%22%3A%22Raghav%20%F0%9F%9A%80%22%7D%26auth_date%3D1700000000"
+        "&tgWebAppVersion=7.0"
+    )
+    extracted = _extract_webapp_init_data(webview_url)
+    extracted.encode("latin-1")
+    assert "=" in extracted and "&" in extracted
+    assert "%F0%9F%9A%80" in extracted
+
+    async def _fake_validate(url: str, **_kwargs: object) -> ValidatedTarget:
+        return ValidatedTarget(
+            url=url,
+            scheme="https",
+            hostname="api2.diskwala.net",
+            port=443,
+            resolved_ips=("93.184.216.34",),
+            pinned_ip="93.184.216.34",
+        )
+
+    monkeypatch.setattr("core.providers.diskwala_provider.validate_url", _fake_validate)
+    monkeypatch.setattr("core.providers.diskwala_provider.verify_pinned_ip", AsyncMock())
+
+    # Non-Latin-1 cookie maps to SOURCE_UNAVAILABLE (never INVALID_URL or UnicodeEncodeError)
+    client_bad_cookie = MagicMock(spec=httpx.AsyncClient)
+    provider_bad_cookie = DiskWalaProvider(
+        http_client=client_bad_cookie,
+        auth_token="ascii_tok",
+        cookie="sess=🚀",
+    )
+    with pytest.raises(MediaSaveoError) as cookie_err:
+        await provider_bad_cookie.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert cookie_err.value.code == ErrorCode.SOURCE_UNAVAILABLE
+
+    # status1 with encrypted data wrapper + downloadLink + fileName + fileSize
+    enc_data = _encrypt_diskwala_payload(
+        {
+            "fileName": "Data_Clip.mp4",
+            "fileSize": "9876543",
+            "downloadLink": "https://cdn.diskwala.net/dl/data_clip.mp4",
+        },
+        DEFAULT_DISKWALA_AES_KEY_HEX,
+    )
+    client_data = MagicMock(spec=httpx.AsyncClient)
+    client_data.post = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+    client_data.get = AsyncMock(
+        return_value=httpx.Response(200, json={"status": "done", "data": enc_data})
+    )
+    provider_data = DiskWalaProvider(http_client=client_data, auth_token="ascii_tok")
+    res_data = await provider_data.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert res_data.items[0].title == "Data_Clip.mp4"
+    assert res_data.items[0].formats[0].filesize_bytes == 9_876_543
+    assert res_data.items[0].formats[0].direct_url == "https://cdn.diskwala.net/dl/data_clip.mp4"
+
+    # status1 with streamUrl field directly
+    client_stream = MagicMock(spec=httpx.AsyncClient)
+    client_stream.post = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+    client_stream.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "status": "done",
+                "file": {
+                    "name": "Stream_Audio.mp3",
+                    "size": 1_234_567,
+                    "streamUrl": "https://cdn.diskwala.net/stream/audio.mp3",
+                },
+            },
+        )
+    )
+    provider_stream = DiskWalaProvider(http_client=client_stream, auth_token="ascii_tok")
+    res_stream = await provider_stream.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert res_stream.items[0].title == "Stream_Audio.mp3"
+    assert res_stream.items[0].formats[0].output_kind == OutputKind.AUDIO_MP3
+    assert res_stream.items[0].formats[0].direct_url == "https://cdn.diskwala.net/stream/audio.mp3"

@@ -10,7 +10,7 @@ import time
 from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 import httpx
 from cryptography.exceptions import InvalidTag
@@ -154,7 +154,8 @@ def _extract_webapp_init_data(webview_url: str) -> str:
         qs = parse_qs(raw, keep_blank_values=False)
         vals = qs.get("tgWebAppData")
         if vals and vals[0].strip():
-            return unquote(vals[0].strip())
+            # Keep '=' and '&' unescaped while ensuring non-ASCII bytes are percent-encoded.
+            return quote(vals[0].strip(), safe="=&%")
     raise MediaSaveoError(
         ErrorCode.ACCESS_RESTRICTED,
         "Telegram WebView URL did not contain tgWebAppData.",
@@ -510,10 +511,30 @@ class DiskWalaProvider(BaseProviderAdapter):
             "Accept": "application/json, text/plain, */*",
         }
         if token:
-            headers["Authorization"] = (
-                token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            safe_token = token.strip()
+            try:
+                safe_token.encode("latin-1")
+            except UnicodeEncodeError:
+                safe_token = quote(safe_token, safe="=&%")
+            auth_val = (
+                safe_token if safe_token.lower().startswith("bearer ") else f"Bearer {safe_token}"
             )
+            try:
+                auth_val.encode("latin-1")
+            except UnicodeEncodeError as exc:
+                raise MediaSaveoError(
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    "DiskWala authorization token contains invalid non-ASCII characters.",
+                ) from exc
+            headers["Authorization"] = auth_val
         if self._cookie:
+            try:
+                self._cookie.encode("latin-1")
+            except UnicodeEncodeError as exc:
+                raise MediaSaveoError(
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    "DiskWala cookie header contains invalid non-Latin-1 characters.",
+                ) from exc
             headers["Cookie"] = self._cookie
         return headers
 
@@ -542,13 +563,13 @@ class DiskWalaProvider(BaseProviderAdapter):
             await verify_pinned_ip(target)
         return target
 
-    async def _post_download_d(
+    async def _post_download1(
         self,
         client: httpx.AsyncClient,
         link: str,
         token: str | None,
     ) -> tuple[int, Any]:
-        target = await self._validated_api_url("/download/d")
+        target = await self._validated_api_url("/download1")
         resp = await client.post(
             target.url,
             json={"link": link},
@@ -561,17 +582,17 @@ class DiskWalaProvider(BaseProviderAdapter):
         except ValueError as exc:
             raise MediaSaveoError(
                 ErrorCode.SOURCE_UNAVAILABLE,
-                "DiskWala download/d returned invalid JSON.",
+                "DiskWala download1 returned invalid JSON.",
             ) from exc
         return resp.status_code, _decrypt_diskwala_response(raw_json, aes_key_hex=self._aes_key_hex)
 
-    async def _get_status_once(
+    async def _get_status1_once(
         self,
         client: httpx.AsyncClient,
         encoded_link: str,
         token: str | None,
     ) -> tuple[int, Any]:
-        target = await self._validated_api_url(f"/status?link={encoded_link}")
+        target = await self._validated_api_url(f"/status1?link={encoded_link}")
         resp = await client.get(
             target.url,
             headers=self._build_api_headers(token),
@@ -583,7 +604,7 @@ class DiskWalaProvider(BaseProviderAdapter):
         except ValueError as exc:
             raise MediaSaveoError(
                 ErrorCode.SOURCE_UNAVAILABLE,
-                "DiskWala status returned invalid JSON.",
+                "DiskWala status1 returned invalid JSON.",
             ) from exc
         return resp.status_code, _decrypt_diskwala_response(raw_json, aes_key_hex=self._aes_key_hex)
 
@@ -608,19 +629,19 @@ class DiskWalaProvider(BaseProviderAdapter):
             client = self._acquire_client()
             token = await self._get_auth_token()
 
-            # 1. POST /download/d (invalidate & retry once on 401/403 when Telethon session is used)
-            status_code, init_data = await self._post_download_d(client, norm.normalized_url, token)
+            # 1. POST /download1 (invalidate & retry once on 401/403 when Telethon session is used)
+            status_code, init_data = await self._post_download1(client, norm.normalized_url, token)
             if status_code in {401, 403} and self._has_telethon_session():
                 self.invalidate_cached_token()
                 token = await self._get_auth_token(force_refresh=True)
-                status_code, init_data = await self._post_download_d(
+                status_code, init_data = await self._post_download1(
                     client, norm.normalized_url, token
                 )
 
             if status_code in {401, 403}:
                 raise MediaSaveoError(
                     ErrorCode.ACCESS_RESTRICTED,
-                    f"DiskWala download/d returned HTTP {status_code}.",
+                    f"DiskWala download1 returned HTTP {status_code}.",
                 )
             if status_code in {404, 410}:
                 raise MediaSaveoError(
@@ -631,40 +652,40 @@ class DiskWalaProvider(BaseProviderAdapter):
             if status_code >= 400:
                 raise MediaSaveoError(
                     ErrorCode.SOURCE_UNAVAILABLE,
-                    f"DiskWala download/d returned HTTP {status_code}.",
+                    f"DiskWala download1 returned HTTP {status_code}.",
                 )
             if isinstance(init_data, dict) and init_data.get("ok") is False:
                 err_msg = str(init_data.get("error") or init_data.get("message") or "")
                 raise self._map_api_error(err_msg, default_code=ErrorCode.SOURCE_UNAVAILABLE)
 
-            # 2. Poll GET /status?link=... with adaptive backoff
+            # 2. Poll GET /status1?link=... with adaptive backoff
             encoded_link = quote(norm.normalized_url, safe="")
             deadline = time.monotonic() + self._status_timeout_seconds
             poll_delay = 0.5
             resolved_payload: dict[str, Any] | None = None
 
             while True:
-                st_code, st_data = await self._get_status_once(client, encoded_link, token)
+                st_code, st_data = await self._get_status1_once(client, encoded_link, token)
                 if st_code in {401, 403} and self._has_telethon_session():
                     self.invalidate_cached_token()
                     token = await self._get_auth_token(force_refresh=True)
-                    st_code, st_data = await self._get_status_once(client, encoded_link, token)
+                    st_code, st_data = await self._get_status1_once(client, encoded_link, token)
 
                 if st_code in {401, 403}:
                     raise MediaSaveoError(
                         ErrorCode.ACCESS_RESTRICTED,
-                        f"DiskWala status returned HTTP {st_code}.",
+                        f"DiskWala status1 returned HTTP {st_code}.",
                     )
                 if st_code in {404, 410}:
                     raise MediaSaveoError(
                         ErrorCode.NO_MEDIA_FOUND,
-                        f"DiskWala status returned HTTP {st_code}.",
+                        f"DiskWala status1 returned HTTP {st_code}.",
                         user_message="This DiskWala link is invalid, expired, or has been removed.",
                     )
                 if st_code >= 400:
                     raise MediaSaveoError(
                         ErrorCode.SOURCE_UNAVAILABLE,
-                        f"DiskWala status returned HTTP {st_code}.",
+                        f"DiskWala status1 returned HTTP {st_code}.",
                     )
 
                 if isinstance(st_data, dict):
@@ -675,6 +696,20 @@ class DiskWalaProvider(BaseProviderAdapter):
                                 st_data["file"], aes_key_hex=self._aes_key_hex
                             ),
                         }
+                    if isinstance(st_data.get("data"), dict):
+                        decrypted_data = _decrypt_diskwala_response(
+                            st_data["data"], aes_key_hex=self._aes_key_hex
+                        )
+                        if isinstance(decrypted_data, dict) and isinstance(
+                            decrypted_data.get("file"), dict
+                        ):
+                            decrypted_data = {
+                                **decrypted_data,
+                                "file": _decrypt_diskwala_response(
+                                    decrypted_data["file"], aes_key_hex=self._aes_key_hex
+                                ),
+                            }
+                        st_data = {**st_data, "data": decrypted_data}
                     state = str(st_data.get("status") or "").strip().lower()
                     if state == "error" or st_data.get("ok") is False:
                         err_msg = str(st_data.get("error") or st_data.get("message") or "")
@@ -686,7 +721,7 @@ class DiskWalaProvider(BaseProviderAdapter):
                 if time.monotonic() >= deadline:
                     raise MediaSaveoError(
                         ErrorCode.JOB_TIMEOUT,
-                        "DiskWala status polling timed out.",
+                        "DiskWala status1 polling timed out.",
                     )
                 await asyncio.sleep(poll_delay)
                 poll_delay = min(2.0, poll_delay * 1.5)
@@ -700,6 +735,11 @@ class DiskWalaProvider(BaseProviderAdapter):
                 else ErrorCode.UNSAFE_DESTINATION
             )
             raise MediaSaveoError(code, str(exc)) from exc
+        except UnicodeEncodeError as exc:
+            raise MediaSaveoError(
+                ErrorCode.SOURCE_UNAVAILABLE,
+                "DiskWala request headers contain invalid non-ASCII characters.",
+            ) from exc
         except ValueError as exc:
             raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
         except httpx.TimeoutException as exc:
@@ -715,24 +755,47 @@ class DiskWalaProvider(BaseProviderAdapter):
                 redact_sensitive_text(str(exc)),
             ) from exc
 
-        file_obj = (
-            resolved_payload.get("file")
-            if isinstance(resolved_payload, dict) and isinstance(resolved_payload.get("file"), dict)
-            else resolved_payload or {}
+        root_obj: dict[str, Any] = resolved_payload if isinstance(resolved_payload, dict) else {}
+        raw_data = root_obj.get("data")
+        data_obj: dict[str, Any] = raw_data if isinstance(raw_data, dict) else {}
+        raw_file = root_obj.get("file")
+        raw_data_file = data_obj.get("file")
+        file_obj: dict[str, Any] = (
+            raw_file
+            if isinstance(raw_file, dict)
+            else raw_data_file
+            if isinstance(raw_data_file, dict)
+            else data_obj
+            if data_obj
+            else root_obj
         )
-        assert isinstance(file_obj, dict)
 
         download_url: str | None = None
-        for key in ("downloadUrl", "download_url", "url", "link", "dlink"):
-            cand = file_obj.get(key) or (resolved_payload or {}).get(key)
-            if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
-                download_url = cand.strip()
+        for container in (file_obj, data_obj, root_obj):
+            if not isinstance(container, dict):
+                continue
+            for key in (
+                "downloadUrl",
+                "download_url",
+                "downloadLink",
+                "download_link",
+                "streamUrl",
+                "stream_url",
+                "url",
+                "link",
+                "dlink",
+            ):
+                cand = container.get(key)
+                if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                    download_url = cand.strip()
+                    break
+            if download_url is not None:
                 break
 
         if not download_url:
             raise MediaSaveoError(
                 ErrorCode.NO_MEDIA_FOUND,
-                "DiskWala status completed without a download URL.",
+                "DiskWala status1 completed without a download URL.",
             )
 
         try:
@@ -744,7 +807,12 @@ class DiskWalaProvider(BaseProviderAdapter):
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
         size_bytes = _parse_size_bytes(
-            file_obj.get("size") or file_obj.get("fileSize") or (resolved_payload or {}).get("size")
+            file_obj.get("size")
+            or file_obj.get("fileSize")
+            or data_obj.get("size")
+            or data_obj.get("fileSize")
+            or root_obj.get("size")
+            or root_obj.get("fileSize")
         )
         if size_bytes is not None and size_bytes > self._max_file_size_bytes:
             raise MediaSaveoError(
@@ -757,7 +825,10 @@ class DiskWalaProvider(BaseProviderAdapter):
             or file_obj.get("fileName")
             or file_obj.get("filename")
             or file_obj.get("title")
-            or (resolved_payload or {}).get("filename")
+            or data_obj.get("name")
+            or data_obj.get("fileName")
+            or root_obj.get("filename")
+            or root_obj.get("name")
         )
         file_id = extract_diskwala_id(norm.normalized_url)
         clean_title = (
