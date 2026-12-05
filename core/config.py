@@ -107,6 +107,17 @@ class Settings(BaseSettings):
     operator_po_token: SecretStr | None = None
     operator_youtube_proxy_url: str | None = None
     operator_diskwala_proxy_url: str | None = None
+    operator_diskwala_api_base_url: str = "https://api2.diskwala.net/api/diskwala"
+    operator_diskwala_session: str | None = None
+    operator_diskwala_app_id: int = Field(default=0, ge=0)
+    operator_diskwala_api_hash: str | None = None
+    operator_diskwala_bot_username: str = "sky577bot"
+    operator_diskwala_app_short_name: str = "open"
+    operator_diskwala_aes_key_hex: str = (
+        "e7109544dab612bd5b80b8a427ac474ba5541b9efff7a4ca1c8ef85df2489c23"
+    )
+    operator_diskwala_auth_token: str | None = None
+    operator_diskwala_cookie: str | None = None
 
     @field_validator(
         "webhook_url",
@@ -124,6 +135,10 @@ class Settings(BaseSettings):
         "operator_po_token",
         "operator_youtube_proxy_url",
         "operator_diskwala_proxy_url",
+        "operator_diskwala_session",
+        "operator_diskwala_api_hash",
+        "operator_diskwala_auth_token",
+        "operator_diskwala_cookie",
         mode="before",
     )
     @classmethod
@@ -136,6 +151,54 @@ class Settings(BaseSettings):
                 return None
             return cleaned
         return value
+
+    @field_validator("operator_diskwala_app_id", mode="before")
+    @classmethod
+    def _empty_diskwala_app_id_to_zero(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1].strip()
+            if not cleaned:
+                return 0
+            return cleaned
+        if value is None:
+            return 0
+        return value
+
+    @field_validator("operator_diskwala_api_base_url", mode="before")
+    @classmethod
+    def _normalize_diskwala_api_base_url(cls, value: Any) -> str:
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1].strip()
+            if cleaned:
+                return cleaned.rstrip("/")
+        return "https://api2.diskwala.net/api/diskwala"
+
+    @field_validator(
+        "operator_diskwala_bot_username",
+        "operator_diskwala_app_short_name",
+        "operator_diskwala_aes_key_hex",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_diskwala_str_defaults(cls, value: Any, info: Any) -> str:
+        defaults = {
+            "operator_diskwala_bot_username": "sky577bot",
+            "operator_diskwala_app_short_name": "open",
+            "operator_diskwala_aes_key_hex": (
+                "e7109544dab612bd5b80b8a427ac474ba5541b9efff7a4ca1c8ef85df2489c23"
+            ),
+        }
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+                cleaned = cleaned[1:-1].strip()
+            if cleaned:
+                return cleaned
+        return defaults[str(info.field_name)]
 
     @field_validator("operator_cookies_path", mode="before")
     @classmethod

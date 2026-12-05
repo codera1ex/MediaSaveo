@@ -1,11 +1,13 @@
-"""Unit tests for DiskWalaProvider (URL matching, SSRF, discovery, streaming, errors)."""
+"""Unit tests for DiskWalaProvider (direct resolver, AES-256-GCM, Telethon auth, SSRF)."""
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from core.config import Settings
 from core.contracts.media import (
@@ -18,7 +20,10 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.compatibility_registry import CompatibilityRegistry
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.diskwala_provider import (
+    DEFAULT_DISKWALA_AES_KEY_HEX,
     DiskWalaProvider,
+    _decrypt_diskwala_response,
+    clear_diskwala_token_cache,
     extract_diskwala_id,
     is_diskwala_url,
 )
@@ -26,30 +31,54 @@ from core.providers.registry import ProviderRegistry
 from core.security.ssrf import ValidatedTarget
 
 
-def test_is_diskwala_url_and_id_extraction_rejects_open_redirects() -> None:
-    assert is_diskwala_url("https://diskwala.com/app/abc123") is True
-    assert is_diskwala_url("https://www.diskwala.in/share/xyz_99") is True
-    assert is_diskwala_url("https://dwlink.in/s/item42") is True
-    assert is_diskwala_url("https://sub.diskwala.net/v/clip1") is True
+def _encrypt_diskwala_payload(payload: dict[str, object], key_hex: str) -> dict[str, object]:
+    iv = os.urandom(12)
+    pt = json.dumps(payload).encode("utf-8")
+    ct_and_tag = AESGCM(bytes.fromhex(key_hex)).encrypt(iv, pt, None)
+    ct, tag = ct_and_tag[:-16], ct_and_tag[-16:]
+    return {
+        "_x": True,
+        "s": iv.hex(),
+        "h": tag.hex(),
+        "p": ct.hex(),
+    }
 
-    # Reject open-redirect bypasses, lookalike suffixes, userinfo, and non-HTTP schemes
+
+def test_is_diskwala_url_and_id_extraction_rejects_open_redirects() -> None:
+    hex24 = "65a1b2c3d4e5f60718293a4b"
+    assert is_diskwala_url(f"https://diskwala.com/app/{hex24}") is True
+    assert is_diskwala_url(f"https://www.diskwala.in/sharing/link/{hex24}") is True
+    assert is_diskwala_url(f"https://diskwala.net/share/{hex24}") is True
+    assert is_diskwala_url("https://diskwala.org/d/abc123") is True
+    assert is_diskwala_url("https://diskwala.co/view/clip99") is True
+    assert is_diskwala_url("https://diskwala.com/v/vid1") is True
+    assert is_diskwala_url("https://diskwala.com/f/file1") is True
+    assert is_diskwala_url("https://dwlink.in/s/item42") is True
+    assert is_diskwala_url("https://miniapp.diskwala.net/") is True
+    assert is_diskwala_url(f"https://t.me/sky577bot/open?startapp={hex24}") is True
+    assert is_diskwala_url("https://t.me/sky577bot?start=ref_xyz") is True
+
+    # Reject open-redirect bypasses, lookalike suffixes, userinfo, and plain t.me posts
     assert is_diskwala_url("https://evil.com/?next=https://diskwala.com/app/abc123") is False
     assert is_diskwala_url("https://diskwala.com.evil.com/app/abc123") is False
     assert is_diskwala_url("https://user:pass@diskwala.com/app/abc123") is False
     assert is_diskwala_url("ftp://diskwala.com/app/abc123") is False
+    assert is_diskwala_url("https://t.me/somechannel/123") is False
     assert is_diskwala_url("https://youtube.com/watch?v=abc") is False
 
-    assert extract_diskwala_id("https://diskwala.com/app/abc123") == "abc123"
+    assert extract_diskwala_id(f"https://diskwala.com/app/{hex24}") == hex24
+    assert extract_diskwala_id(f"https://t.me/sky577bot/open?startapp=app_{hex24}") == hex24
     assert extract_diskwala_id("https://dwlink.in/s/item42") == "item42"
     assert extract_diskwala_id("https://diskwala.com/?file_id=f999") == "f999"
 
 
-def test_compatibility_registry_and_provider_registry_wiring() -> None:
+def test_compatibility_registry_and_settings_defaults() -> None:
     compat = CompatibilityRegistry.load_from_manifests()
     entry = compat.match_url("https://www.diskwala.com/app/abc123")
     assert entry is not None
     assert entry.provider_id == "diskwala"
     assert entry.display_name == "DiskWala"
+    assert compat.match_url("https://miniapp.diskwala.net/") is not None
 
     ytdlp_stub = MagicMock()
     ytdlp_stub.provider_id = "ytdlp"
@@ -60,9 +89,164 @@ def test_compatibility_registry_and_provider_registry_wiring() -> None:
     assert reg.resolve("https://diskwala.com/app/abc123") is provider
     assert reg.resolve("https://youtube.com/watch?v=abc") is ytdlp_stub
 
+    s = Settings(
+        bot_token="123456:ABCDEF",  # type: ignore[arg-type]
+        operator_diskwala_api_base_url=" https://api2.diskwala.net/api/diskwala/ ",
+        operator_diskwala_app_id="",  # type: ignore[arg-type]
+        operator_diskwala_session="   ",
+        operator_diskwala_api_hash=" ",
+        operator_diskwala_bot_username=" ",
+        operator_diskwala_app_short_name=" ",
+        operator_diskwala_aes_key_hex=" ",
+    )
+    assert s.operator_diskwala_api_base_url == "https://api2.diskwala.net/api/diskwala"
+    assert s.operator_diskwala_app_id == 0
+    assert s.operator_diskwala_session is None
+    assert s.operator_diskwala_api_hash is None
+    assert s.operator_diskwala_bot_username == "sky577bot"
+    assert s.operator_diskwala_app_short_name == "open"
+    assert s.operator_diskwala_aes_key_hex == DEFAULT_DISKWALA_AES_KEY_HEX
+
+
+def test_aes_256_gcm_decrypt_diskwala_response() -> None:
+    plain = {"ok": True, "status": "done", "downloadUrl": "https://cdn.diskwala.net/v.mp4"}
+    encrypted = _encrypt_diskwala_payload(plain, DEFAULT_DISKWALA_AES_KEY_HEX)
+    assert _decrypt_diskwala_response(encrypted, aes_key_hex=DEFAULT_DISKWALA_AES_KEY_HEX) == plain
+    assert _decrypt_diskwala_response(plain, aes_key_hex=DEFAULT_DISKWALA_AES_KEY_HEX) == plain
+
+    tampered = dict(encrypted)
+    tampered["h"] = "00" * 16
+    with pytest.raises(MediaSaveoError) as err:
+        _decrypt_diskwala_response(tampered, aes_key_hex=DEFAULT_DISKWALA_AES_KEY_HEX)
+    assert err.value.code == ErrorCode.PROCESSING_FAILED
+
 
 @pytest.mark.asyncio
-async def test_diskwala_ssrf_rejection_on_redirect_and_extracted_url(
+async def test_missing_session_or_auth_raises_access_restricted() -> None:
+    provider = DiskWalaProvider()
+    with pytest.raises(MediaSaveoError) as exc_info:
+        await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
+    assert "user session or authenticated token" in exc_info.value.user_message
+
+
+@pytest.mark.asyncio
+async def test_token_caching_and_401_invalidation_retry_plus_status_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clear_diskwala_token_cache()
+
+    async def _fake_validate(url: str, **_kwargs: object) -> ValidatedTarget:
+        return ValidatedTarget(
+            url=url,
+            scheme="https",
+            hostname="api2.diskwala.net",
+            port=443,
+            resolved_ips=("93.184.216.34",),
+            pinned_ip="93.184.216.34",
+        )
+
+    monkeypatch.setattr("core.providers.diskwala_provider.validate_url", _fake_validate)
+    monkeypatch.setattr("core.providers.diskwala_provider.verify_pinned_ip", AsyncMock())
+    monkeypatch.setattr("core.providers.diskwala_provider.asyncio.sleep", AsyncMock())
+
+    token_calls = 0
+
+    def _fake_telethon_sync(**_kwargs: object) -> str:
+        nonlocal token_calls
+        token_calls += 1
+        return f"secret_miniapp_tok_{token_calls}"
+
+    monkeypatch.setattr(
+        "core.providers.diskwala_provider._run_telethon_token_sync",
+        _fake_telethon_sync,
+    )
+
+    seen_auth_headers: list[str] = []
+    post_attempts = 0
+    status_polls = 0
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_attempts, status_polls
+        seen_auth_headers.append(request.headers.get("authorization", ""))
+        assert request.headers.get("x-bot-id") == "diskwala"
+        assert request.headers.get("origin") == "https://miniapp.diskwala.net"
+
+        if request.method == "POST" and request.url.path.endswith("/download/d"):
+            post_attempts += 1
+            if post_attempts == 1:
+                return httpx.Response(401, json={"ok": False, "error": "expired"})
+            return httpx.Response(
+                200,
+                json=_encrypt_diskwala_payload({"ok": True}, DEFAULT_DISKWALA_AES_KEY_HEX),
+            )
+
+        if request.method == "GET" and request.url.path.endswith("/status"):
+            status_polls += 1
+            if status_polls == 1:
+                return httpx.Response(
+                    200,
+                    json=_encrypt_diskwala_payload(
+                        {"status": "pending"}, DEFAULT_DISKWALA_AES_KEY_HEX
+                    ),
+                )
+            inner_file = _encrypt_diskwala_payload(
+                {
+                    "name": "Resolved_Movie.mp4",
+                    "size": 12_345_678,
+                    "downloadUrl": "https://cdn.diskwala.net/files/resolved.mp4",
+                },
+                DEFAULT_DISKWALA_AES_KEY_HEX,
+            )
+            return httpx.Response(
+                200,
+                json={"status": "done", "file": inner_file},
+            )
+
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        provider = DiskWalaProvider(
+            http_client=client,
+            session="secret_string_session_xyz",
+            app_id=12345,
+            api_hash="secret_api_hash_abc",
+            cookie="secret_cookie_val",
+        )
+        res = await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+        assert res.provider_id == "diskwala"
+        assert res.count_kind == DiscoveryCountKind.SINGLE
+        assert res.items[0].title == "Resolved_Movie.mp4"
+        assert res.items[0].formats[0].filesize_bytes == 12_345_678
+        assert res.items[0].formats[0].direct_url == "https://cdn.diskwala.net/files/resolved.mp4"
+
+        assert token_calls == 2  # initial + 1 refresh after 401
+        assert post_attempts == 2
+        assert status_polls == 2
+        assert seen_auth_headers[0] == "Bearer secret_miniapp_tok_1"
+        assert seen_auth_headers[1] == "Bearer secret_miniapp_tok_2"
+
+        # Second call reuses cached token_2 without re-running Telethon
+        status_polls = 0
+        await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+        assert token_calls == 2
+
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    for secret in (
+        "secret_string_session_xyz",
+        "secret_api_hash_abc",
+        "secret_miniapp_tok_1",
+        "secret_miniapp_tok_2",
+        "secret_cookie_val",
+        DEFAULT_DISKWALA_AES_KEY_HEX,
+    ):
+        assert secret not in combined
+
+
+@pytest.mark.asyncio
+async def test_status_error_timeout_and_ssrf_blocking(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def _fake_validate(url: str, **_kwargs: object) -> ValidatedTarget:
@@ -73,7 +257,7 @@ async def test_diskwala_ssrf_rejection_on_redirect_and_extracted_url(
         return ValidatedTarget(
             url=url,
             scheme="https",
-            hostname="diskwala.com",
+            hostname="api2.diskwala.net",
             port=443,
             resolved_ips=("93.184.216.34",),
             pinned_ip="93.184.216.34",
@@ -81,141 +265,52 @@ async def test_diskwala_ssrf_rejection_on_redirect_and_extracted_url(
 
     monkeypatch.setattr("core.providers.diskwala_provider.validate_url", _fake_validate)
     monkeypatch.setattr("core.providers.diskwala_provider.verify_pinned_ip", AsyncMock())
+    monkeypatch.setattr("core.providers.diskwala_provider.asyncio.sleep", AsyncMock())
 
-    # Redirect to internal metadata IP is blocked
-    client_redir = MagicMock(spec=httpx.AsyncClient)
-    client_redir.get = AsyncMock(
-        return_value=httpx.Response(
-            302,
-            headers={"location": "http://169.254.169.254/latest/meta-data"},
-        )
-    )
-    provider_redir = DiskWalaProvider(http_client=client_redir)
-    with pytest.raises(MediaSaveoError) as exc_info:
-        await provider_redir.discover("https://diskwala.com/app/ssrf1")
-    assert exc_info.value.code == ErrorCode.UNSAFE_DESTINATION
-
-    # Extracted media URL pointing to localhost is also blocked
-    client_payload = MagicMock(spec=httpx.AsyncClient)
-    client_payload.get = AsyncMock(
-        return_value=httpx.Response(
-            200,
-            json={"status": True, "data": {"dlink": "http://127.0.0.1/secret.mp4"}},
-        )
-    )
-    provider_payload = DiskWalaProvider(http_client=client_payload)
-    with pytest.raises(MediaSaveoError) as exc_payload:
-        await provider_payload.discover("https://diskwala.com/app/ssrf2")
-    assert exc_payload.value.code == ErrorCode.UNSAFE_DESTINATION
-
-
-@pytest.mark.asyncio
-async def test_diskwala_discovery_json_html_and_error_mapping(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    async def _fake_validate(url: str, **_kwargs: object) -> ValidatedTarget:
-        return ValidatedTarget(
-            url=url,
-            scheme="https",
-            hostname="diskwala.com",
-            port=443,
-            resolved_ips=("93.184.216.34",),
-            pinned_ip="93.184.216.34",
-        )
-
-    monkeypatch.setattr("core.providers.diskwala_provider.validate_url", _fake_validate)
-    monkeypatch.setattr("core.providers.diskwala_provider.verify_pinned_ip", AsyncMock())
-
-    # 1. JSON API payload discovery
+    # 1. status == "error" -> NO_MEDIA_FOUND
     client = MagicMock(spec=httpx.AsyncClient)
+    client.post = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
+    client.get = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            json={"status": "error", "error": "File not found or deleted"},
+        )
+    )
+    provider = DiskWalaProvider(
+        http_client=client,
+        auth_token="tok_static",
+        status_timeout_seconds=0.05,
+    )
+    with pytest.raises(MediaSaveoError) as err_nf:
+        await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert err_nf.value.code == ErrorCode.NO_MEDIA_FOUND
+
+    # 2. status polling timeout -> JOB_TIMEOUT
+    client.get = AsyncMock(return_value=httpx.Response(200, json={"status": "pending"}))
+    with pytest.raises(MediaSaveoError) as err_to:
+        await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert err_to.value.code == ErrorCode.JOB_TIMEOUT
+
+    # 3. SSRF unsafe download URL returned by status -> UNSAFE_DESTINATION
     client.get = AsyncMock(
         return_value=httpx.Response(
             200,
             json={
-                "status": True,
-                "data": {
-                    "file_name": "Sample_Clip.mp4",
-                    "size": 2_048_000,
-                    "download_url": "https://cdn.diskwala.com/files/sample.mp4",
+                "status": "done",
+                "file": {
+                    "name": "evil.mp4",
+                    "downloadUrl": "http://127.0.0.1/internal.mp4",
                 },
             },
         )
     )
-    provider = DiskWalaProvider(http_client=client)
-    res = await provider.discover("https://diskwala.com/app/vid1")
-    assert res.provider_id == "diskwala"
-    assert res.count_kind == DiscoveryCountKind.SINGLE
-    assert res.items[0].title == "Sample_Clip.mp4"
-    assert res.items[0].formats[0].output_kind == OutputKind.VIDEO_MP4
-    assert res.items[0].formats[0].filesize_bytes == 2_048_000
-    assert res.items[0].formats[0].direct_url == "https://cdn.diskwala.com/files/sample.mp4"
-
-    # 2. HTML __NEXT_DATA__ + og:image discovery
-    next_data = json.dumps(
-        {
-            "props": {
-                "pageProps": {
-                    "file": {
-                        "title": "NextData Track",
-                        "streamUrl": "https://cdn.diskwala.com/audio/track.mp3",
-                    }
-                }
-            }
-        }
-    )
-    html_body = (
-        "<html><head>"
-        '<meta property="og:image" content="https://cdn.diskwala.com/thumb.jpg">'
-        f'<script id="__NEXT_DATA__" type="application/json">{next_data}</script>'
-        "</head><body></body></html>"
-    )
-    client.get = AsyncMock(
-        return_value=httpx.Response(200, text=html_body, headers={"content-type": "text/html"})
-    )
-    res_html = await provider.discover("https://diskwala.com/app/aud1")
-    assert res_html.items[0].title == "NextData Track"
-    assert res_html.items[0].thumbnail_url == "https://cdn.diskwala.com/thumb.jpg"
-    assert res_html.items[0].formats[0].output_kind == OutputKind.AUDIO_MP3
-    assert res_html.items[0].formats[0].is_audio_only is True
-
-    # 3. 404 -> NO_MEDIA_FOUND
-    client.get = AsyncMock(return_value=httpx.Response(404, text="Not found"))
-    with pytest.raises(MediaSaveoError) as err_404:
-        await provider.discover("https://diskwala.com/app/missing")
-    assert err_404.value.code == ErrorCode.NO_MEDIA_FOUND
-
-    # 4. 403 / need verify -> ACCESS_RESTRICTED
-    client.get = AsyncMock(return_value=httpx.Response(403, text="Forbidden"))
-    with pytest.raises(MediaSaveoError) as err_403:
-        await provider.discover("https://diskwala.com/app/private")
-    assert err_403.value.code == ErrorCode.ACCESS_RESTRICTED
-
-    # 5. 503 -> SOURCE_UNAVAILABLE
-    client.get = AsyncMock(return_value=httpx.Response(503, text="Busy"))
-    with pytest.raises(MediaSaveoError) as err_503:
-        await provider.discover("https://diskwala.com/app/busy")
-    assert err_503.value.code == ErrorCode.SOURCE_UNAVAILABLE
-
-    # 6. Oversized -> FILE_TOO_LARGE
-    client.get = AsyncMock(
-        return_value=httpx.Response(
-            200,
-            json={
-                "status": True,
-                "data": {
-                    "size": 5_000_000_000,
-                    "download_url": "https://cdn.diskwala.com/files/huge.mp4",
-                },
-            },
-        )
-    )
-    with pytest.raises(MediaSaveoError) as err_big:
-        await provider.discover("https://diskwala.com/app/huge")
-    assert err_big.value.code == ErrorCode.FILE_TOO_LARGE
+    with pytest.raises(MediaSaveoError) as err_ssrf:
+        await provider.discover("https://diskwala.com/app/65a1b2c3d4e5f60718293a4b")
+    assert err_ssrf.value.code == ErrorCode.UNSAFE_DESTINATION
 
 
 @pytest.mark.asyncio
-async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
+async def test_diskwala_streaming_download_progress_and_part_cleanup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -223,7 +318,7 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
         return ValidatedTarget(
             url=url,
             scheme="https",
-            hostname="cdn.diskwala.com",
+            hostname="cdn.diskwala.net",
             port=443,
             resolved_ips=("93.184.216.34",),
             pinned_ip="93.184.216.34",
@@ -247,8 +342,7 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
             content=b"hello12345",
         )
 
-    transport = httpx.MockTransport(_stream_handler)
-    async with httpx.AsyncClient(transport=transport) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_stream_handler)) as client:
         provider = DiskWalaProvider(http_client=client, max_file_size_bytes=5000)
         progress_updates: list[tuple[int, int | None]] = []
 
@@ -261,12 +355,12 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
             label="DiskWala MP4",
             ext="mp4",
             output_kind=OutputKind.VIDEO_MP4,
-            direct_url="https://cdn.diskwala.com/files/ok.mp4",
+            direct_url="https://cdn.diskwala.net/files/ok.mp4",
         )
         req = ProcessingRequest(
             job_id="dw-job-1",
             provider_id="diskwala",
-            source_url="https://diskwala.com/app/ok1",
+            source_url="https://diskwala.com/app/65a1b2c3d4e5f60718293a4b",
             selected_format=fmt,
             output_kind=OutputKind.VIDEO_MP4,
             max_file_size_bytes=2_000_000,
@@ -281,7 +375,7 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
         bad_req = req.model_copy(
             update={
                 "selected_format": fmt.model_copy(
-                    update={"direct_url": "https://cdn.diskwala.com/files/fail.mp4"}
+                    update={"direct_url": "https://cdn.diskwala.net/files/fail.mp4"}
                 )
             }
         )
@@ -294,7 +388,7 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
         big_req = req.model_copy(
             update={
                 "selected_format": fmt.model_copy(
-                    update={"direct_url": "https://cdn.diskwala.com/files/oversize.mp4"}
+                    update={"direct_url": "https://cdn.diskwala.net/files/oversize.mp4"}
                 )
             }
         )
@@ -303,11 +397,5 @@ async def test_diskwala_streaming_download_progress_cleanup_and_proxy_redaction(
         assert err_size.value.code == ErrorCode.FILE_TOO_LARGE
         assert not list(tmp_path.glob(".*.part"))
 
-    # Settings proxy URL validation and secret-safe pooled client lifecycle
-    s = Settings(
-        bot_token="123456:ABCDEF",  # type: ignore[arg-type]
-        operator_diskwala_proxy_url="  socks5://user:topsecret@127.0.0.1:40000  ",
-    )
-    assert s.operator_diskwala_proxy_url == "socks5://user:topsecret@127.0.0.1:40000"
-    proxied = DiskWalaProvider(proxy_url=s.operator_diskwala_proxy_url)
+    proxied = DiskWalaProvider(proxy_url="socks5://user:topsecret@127.0.0.1:40000")
     await proxied.aclose()

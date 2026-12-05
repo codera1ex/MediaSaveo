@@ -1,15 +1,20 @@
-"""SSRF-hardened DiskWala (diskwala.com and mirror/short links) provider adapter."""
+"""SSRF-hardened DiskWala resolver (api2.diskwala.net + AES-256-GCM + Telethon Mini App auth)."""
 
 import asyncio
 import contextlib
-import html as html_lib
+import hashlib
 import json
 import re
+import threading
+import time
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from core.contracts.media import (
     DiscoveryCountKind,
@@ -22,7 +27,6 @@ from core.contracts.media import (
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 from core.providers.base import BaseProviderAdapter, ProgressCallback
-from core.providers.webpage_fallback import DEFAULT_BROWSER_HEADERS
 from core.security.redactor import redact_sensitive_text, redact_url
 from core.security.ssrf import (
     SSRFError,
@@ -35,58 +39,24 @@ from core.security.url_normalizer import normalize_url
 
 logger = get_logger("core.providers.diskwala")
 
-DISKWALA_DOMAINS: frozenset[str] = frozenset(
-    {
-        "diskwala.com",
-        "diskwala.in",
-        "diskwala.net",
-        "diskwala.org",
-        "diskwala.co",
-        "dwlink.in",
-    }
-)
+DEFAULT_DISKWALA_API_BASE_URL = "https://api2.diskwala.net/api/diskwala"
+DEFAULT_DISKWALA_AES_KEY_HEX = "e7109544dab612bd5b80b8a427ac474ba5541b9efff7a4ca1c8ef85df2489c23"
+DEFAULT_DISKWALA_BOT_USERNAME = "sky577bot"
+DEFAULT_DISKWALA_APP_SHORT_NAME = "open"
+_TOKEN_CACHE_TTL_SECONDS = 3600.0
 
-_SHARE_PATH_RE = re.compile(
-    r"^/(?:app|share|file|video|watch|v|s|d)/([A-Za-z0-9_-]{3,128})(?:/|$)",
-    re.IGNORECASE,
-)
-_NEXT_DATA_RE = re.compile(
-    r"<script[^>]+id=[\"']__NEXT_DATA__[\"'][^>]*>(.*?)</script>",
-    re.IGNORECASE | re.DOTALL,
-)
-_META_TAG_RE = re.compile(
-    r"<meta\s+[^>]*?(?:property|name)=[\"']([^\"']+)[\"'][^>]*?content=[\"']([^\"']*)[\"'][^>]*>",
-    re.IGNORECASE,
-)
-_META_TAG_REV_RE = re.compile(
-    r"<meta\s+[^>]*?content=[\"']([^\"']*)[\"'][^>]*?(?:property|name)=[\"']([^\"']+)[\"'][^>]*>",
-    re.IGNORECASE,
-)
-_VIDEO_SRC_RE = re.compile(
-    r"<(?:video|source)[^>]+src=[\"'](https?://[^\"']+)[\"']",
-    re.IGNORECASE,
-)
-_JSON_MEDIA_URL_RE = re.compile(
-    r"\"(?:dlink|download_url|downloadUrl|video_url|videoUrl|stream_url|streamUrl|file_url|fileUrl|media_url|mediaUrl)\"\s*:\s*\"(https?:\\?/\\?/[^\"\\]+(?:\\.[^\"\\]+)*)\"",
-    re.IGNORECASE,
-)
-_TITLE_TAG_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_DISKWALA_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)*diskwala\.[a-z]{2,}$", re.IGNORECASE)
+_DISKWALA_EXTRA_HOSTS = frozenset({"dwlink.in"})
+_TELEGRAM_HOSTS = frozenset({"t.me", "telegram.me"})
 
-_RESTRICTED_MARKERS = (
-    "need verify",
-    "captcha",
-    "access denied",
-    "private file",
-    "password required",
-    "login required",
-    "unauthorized",
+_DISKWALA_PATH_RE = re.compile(
+    r"^/(?:app|sharing/link|share|file|video|watch|view|v|f|s|d)(?:/|$)",
+    re.IGNORECASE,
 )
-_EXPIRED_MARKERS = (
-    "file not found",
-    "link expired",
-    "has been deleted",
-    "no longer available",
-    "invalid link",
+_HEX24_RE = re.compile(r"(?:^|/)([0-9a-fA-F]{24})(?:/|$)")
+_SHARE_ID_RE = re.compile(
+    r"^/(?:app|sharing/link|share|file|video|watch|view|v|f|s|d)/([A-Za-z0-9_-]{3,128})(?:/|$)",
+    re.IGNORECASE,
 )
 
 _EXT_TO_OUTPUT: dict[str, tuple[OutputKind, bool]] = {
@@ -119,8 +89,154 @@ _MIME_TO_EXT: dict[str, str] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Dedicated background thread event loop + thread-safe TTL cache for Telethon
+# ---------------------------------------------------------------------------
+
+_BG_LOOP_LOCK = threading.Lock()
+_BG_LOOP: asyncio.AbstractEventLoop | None = None
+_BG_THREAD: threading.Thread | None = None
+
+_TOKEN_CACHE_LOCK = threading.Lock()
+_TOKEN_CACHE: dict[tuple[str, int, str, str], tuple[str, float]] = {}
+
+
+def _get_telethon_bg_loop() -> asyncio.AbstractEventLoop:
+    """Return a singleton background-thread event loop for Telethon calls."""
+    global _BG_LOOP, _BG_THREAD
+    with _BG_LOOP_LOCK:
+        if _BG_LOOP is not None and _BG_LOOP.is_running():
+            return _BG_LOOP
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def _runner() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=_runner, name="diskwala-telethon-loop", daemon=True)
+        thread.start()
+        ready.wait(timeout=5.0)
+        _BG_LOOP = loop
+        _BG_THREAD = thread
+        return loop
+
+
+def _token_cache_key(
+    *,
+    session_str: str,
+    app_id: int,
+    bot_username: str,
+    app_short_name: str,
+) -> tuple[str, int, str, str]:
+    session_digest = hashlib.sha256(session_str.encode("utf-8")).hexdigest()[:24]
+    return (
+        session_digest,
+        app_id,
+        bot_username.strip().lstrip("@").lower(),
+        app_short_name.strip().lower(),
+    )
+
+
+def clear_diskwala_token_cache() -> None:
+    """Clear all cached Telethon Mini App tokens (primarily for tests)."""
+    with _TOKEN_CACHE_LOCK:
+        _TOKEN_CACHE.clear()
+
+
+def _extract_webapp_init_data(webview_url: str) -> str:
+    """Extract tgWebAppData bearer token from Telegram RequestAppWebView URL."""
+    parts = urlsplit(webview_url)
+    for raw in (parts.fragment, parts.query):
+        if not raw:
+            continue
+        qs = parse_qs(raw, keep_blank_values=False)
+        vals = qs.get("tgWebAppData")
+        if vals and vals[0].strip():
+            return unquote(vals[0].strip())
+    raise MediaSaveoError(
+        ErrorCode.ACCESS_RESTRICTED,
+        "Telegram WebView URL did not contain tgWebAppData.",
+    )
+
+
+async def _fetch_telethon_miniapp_token_on_bg_loop(
+    *,
+    session_str: str,
+    app_id: int,
+    api_hash: str,
+    bot_username: str,
+    app_short_name: str,
+) -> str:
+    from telethon import TelegramClient  # type: ignore[import-untyped]
+    from telethon.sessions import StringSession  # type: ignore[import-untyped]
+    from telethon.tl.functions.messages import (  # type: ignore[import-untyped]
+        RequestAppWebViewRequest,
+    )
+    from telethon.tl.types import (  # type: ignore[import-untyped]
+        InputBotAppShortName,
+        InputPeerSelf,
+    )
+
+    client = TelegramClient(StringSession(session_str), app_id, api_hash)
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                "DiskWala Telethon user session is not authorized.",
+            )
+        bot_entity = await client.get_input_entity(bot_username.strip().lstrip("@"))
+        app = InputBotAppShortName(bot_id=bot_entity, short_name=app_short_name.strip())
+        res = await client(
+            RequestAppWebViewRequest(
+                peer=InputPeerSelf(),
+                app=app,
+                platform="android",
+            )
+        )
+        webview_url = str(getattr(res, "url", "") or "")
+        if not webview_url:
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                "DiskWala Mini App WebView URL was empty.",
+            )
+        return _extract_webapp_init_data(webview_url)
+    finally:
+        with contextlib.suppress(Exception):
+            await client.disconnect()
+
+
+def _run_telethon_token_sync(
+    *,
+    session_str: str,
+    app_id: int,
+    api_hash: str,
+    bot_username: str,
+    app_short_name: str,
+) -> str:
+    bg_loop = _get_telethon_bg_loop()
+    fut: Future[str] = asyncio.run_coroutine_threadsafe(
+        _fetch_telethon_miniapp_token_on_bg_loop(
+            session_str=session_str,
+            app_id=app_id,
+            api_hash=api_hash,
+            bot_username=bot_username,
+            app_short_name=app_short_name,
+        ),
+        bg_loop,
+    )
+    return fut.result(timeout=30.0)
+
+
+# ---------------------------------------------------------------------------
+# URL matching, ID extraction, and AES-256-GCM decryption
+# ---------------------------------------------------------------------------
+
+
 def is_diskwala_url(url: str) -> bool:
-    """Return True strictly when url points to a recognized DiskWala host."""
+    """Return True strictly when url points to a recognized DiskWala or Mini App link."""
     if not url or not isinstance(url, str):
         return False
     cleaned = url.strip()
@@ -138,31 +254,83 @@ def is_diskwala_url(url: str) -> bool:
     host = (parts.hostname or "").lower().rstrip(".")
     if not host:
         return False
-    return any(host == domain or host.endswith(f".{domain}") for domain in DISKWALA_DOMAINS)
+
+    if host in _TELEGRAM_HOSTS:
+        qs = parse_qs(parts.query)
+        return bool(
+            (qs.get("startapp") and qs["startapp"][0].strip())
+            or (qs.get("start") and qs["start"][0].strip())
+        )
+
+    if host == "miniapp.diskwala.net":
+        return True
+
+    if _DISKWALA_HOST_RE.match(host) or any(
+        host == d or host.endswith(f".{d}") for d in _DISKWALA_EXTRA_HOSTS
+    ):
+        path = parts.path or ""
+        if _DISKWALA_PATH_RE.match(path) or _HEX24_RE.search(path):
+            return True
+        qs = parse_qs(parts.query)
+        return any(qs.get(k) and qs[k][0].strip() for k in ("id", "file_id", "share_id", "s"))
+
+    return False
 
 
 def extract_diskwala_id(url: str) -> str | None:
-    """Extract the share/file identifier from a DiskWala URL if present."""
+    """Extract a 24-hex ObjectId or DiskWala share/query ID from url."""
     try:
         parts = urlsplit(url.strip())
     except ValueError:
         return None
-    match = _SHARE_PATH_RE.match(parts.path or "")
+    path = parts.path or ""
+    hex_match = _HEX24_RE.search(path)
+    if hex_match:
+        return hex_match.group(1)
+    match = _SHARE_ID_RE.match(path)
     if match:
         return match.group(1)
     qs = parse_qs(parts.query)
-    for key in ("id", "file_id", "share_id", "s"):
+    for key in ("id", "file_id", "share_id", "s", "startapp", "start"):
         vals = qs.get(key)
         if vals and vals[0].strip():
-            return vals[0].strip()
+            raw = vals[0].strip()
+            tail_hex = re.search(r"([0-9a-fA-F]{24})$", raw)
+            return tail_hex.group(1) if tail_hex else raw
     return None
 
 
-def _guess_extension(url: str, content_type: str | None = None) -> str:
-    path = urlsplit(url).path.lower()
-    for ext in _EXT_TO_OUTPUT:
-        if path.endswith(ext):
-            return ext
+def _decrypt_diskwala_response(
+    obj: Any,
+    *,
+    aes_key_hex: str = DEFAULT_DISKWALA_AES_KEY_HEX,
+) -> Any:
+    """Decrypt a DiskWala AES-256-GCM `_x: true` envelope (`s`=IV, `h`=tag, `p`=ciphertext)."""
+    if not isinstance(obj, dict) or obj.get("_x") is not True:
+        return obj
+    try:
+        iv_hex = str(obj["s"])
+        tag_hex = str(obj["h"])
+        ct_hex = str(obj["p"])
+        key = bytes.fromhex(aes_key_hex.strip())
+        iv = bytes.fromhex(iv_hex)
+        tag = bytes.fromhex(tag_hex)
+        ciphertext = bytes.fromhex(ct_hex)
+        plaintext = AESGCM(key).decrypt(iv, ciphertext + tag, None)
+        return json.loads(plaintext.decode("utf-8"))
+    except (KeyError, TypeError, ValueError, InvalidTag) as exc:
+        raise MediaSaveoError(
+            ErrorCode.PROCESSING_FAILED,
+            "Failed to decrypt DiskWala API payload.",
+        ) from exc
+
+
+def _guess_extension(url: str, filename: str | None = None, content_type: str | None = None) -> str:
+    for candidate in (filename or "", urlsplit(url).path):
+        lowered = candidate.lower()
+        for ext in _EXT_TO_OUTPUT:
+            if lowered.endswith(ext):
+                return ext
     if content_type:
         mime = content_type.split(";", 1)[0].strip().lower()
         if mime in _MIME_TO_EXT:
@@ -170,69 +338,17 @@ def _guess_extension(url: str, content_type: str | None = None) -> str:
     return ".mp4"
 
 
-def _walk_json_for_media(payload: Any) -> tuple[str | None, str | None, int | None]:
-    """Recursively extract (media_url, title, size_bytes) from nested JSON structures."""
-    found_url: str | None = None
-    found_title: str | None = None
-    found_size: int | None = None
-
-    def _visit(node: Any) -> None:
-        nonlocal found_url, found_title, found_size
-        if isinstance(node, dict):
-            for key in (
-                "dlink",
-                "download_url",
-                "downloadUrl",
-                "video_url",
-                "videoUrl",
-                "stream_url",
-                "streamUrl",
-                "file_url",
-                "fileUrl",
-                "media_url",
-                "mediaUrl",
-                "url",
-            ):
-                val = node.get(key)
-                if (
-                    isinstance(val, str)
-                    and val.startswith(("http://", "https://"))
-                    and not found_url
-                ):
-                    found_url = val.strip()
-            for tkey in ("file_name", "fileName", "filename", "title", "name"):
-                tval = node.get(tkey)
-                if isinstance(tval, str) and tval.strip() and not found_title:
-                    found_title = tval.strip()
-            for skey in ("size", "file_size", "fileSize", "filesize", "size_bytes"):
-                sval = node.get(skey)
-                if isinstance(sval, int) and sval > 0 and found_size is None:
-                    found_size = sval
-                elif isinstance(sval, str) and sval.isdigit() and found_size is None:
-                    parsed_size = int(sval)
-                    if parsed_size > 0:
-                        found_size = parsed_size
-            for child in node.values():
-                _visit(child)
-        elif isinstance(node, list):
-            for item in node:
-                _visit(item)
-
-    _visit(payload)
-    return found_url, found_title, found_size
-
-
-def _extract_meta_map(html_text: str) -> dict[str, str]:
-    meta: dict[str, str] = {}
-    for match in _META_TAG_RE.finditer(html_text):
-        meta[match.group(1).strip().lower()] = html_lib.unescape(match.group(2).strip())
-    for match in _META_TAG_REV_RE.finditer(html_text):
-        meta[match.group(2).strip().lower()] = html_lib.unescape(match.group(1).strip())
-    return meta
+def _parse_size_bytes(val: Any) -> int | None:
+    if isinstance(val, int) and val > 0:
+        return val
+    if isinstance(val, str) and val.strip().isdigit():
+        parsed = int(val.strip())
+        return parsed if parsed > 0 else None
+    return None
 
 
 class DiskWalaProvider(BaseProviderAdapter):
-    """Async SSRF-hardened extractor and streaming downloader for DiskWala links."""
+    """Async SSRF-hardened DiskWala resolver using api2.diskwala.net and Mini App auth."""
 
     provider_id = "diskwala"
 
@@ -240,20 +356,57 @@ class DiskWalaProvider(BaseProviderAdapter):
         self,
         *,
         proxy_url: str | None = None,
+        api_base_url: str = DEFAULT_DISKWALA_API_BASE_URL,
+        session: str | None = None,
+        app_id: int = 0,
+        api_hash: str | None = None,
+        bot_username: str = DEFAULT_DISKWALA_BOT_USERNAME,
+        app_short_name: str = DEFAULT_DISKWALA_APP_SHORT_NAME,
+        aes_key_hex: str = DEFAULT_DISKWALA_AES_KEY_HEX,
+        auth_token: str | None = None,
+        cookie: str | None = None,
         allow_non_standard_ports: bool = False,
         max_redirect_hops: int = 5,
         max_file_size_bytes: int = 2_097_152_000,
         request_timeout_seconds: float = 20.0,
+        status_timeout_seconds: float = 60.0,
         download_timeout_seconds: float = 900.0,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._proxy_url = (
             proxy_url.strip() if isinstance(proxy_url, str) and proxy_url.strip() else None
         )
+        cleaned_base = api_base_url.strip().rstrip("/") if isinstance(api_base_url, str) else ""
+        self._api_base_url = cleaned_base or DEFAULT_DISKWALA_API_BASE_URL
+        self._session = session.strip() if isinstance(session, str) and session.strip() else None
+        self._app_id = int(app_id) if app_id else 0
+        self._api_hash = (
+            api_hash.strip() if isinstance(api_hash, str) and api_hash.strip() else None
+        )
+        self._bot_username = (
+            bot_username.strip().lstrip("@")
+            if isinstance(bot_username, str) and bot_username.strip()
+            else DEFAULT_DISKWALA_BOT_USERNAME
+        )
+        self._app_short_name = (
+            app_short_name.strip()
+            if isinstance(app_short_name, str) and app_short_name.strip()
+            else DEFAULT_DISKWALA_APP_SHORT_NAME
+        )
+        self._aes_key_hex = (
+            aes_key_hex.strip()
+            if isinstance(aes_key_hex, str) and aes_key_hex.strip()
+            else DEFAULT_DISKWALA_AES_KEY_HEX
+        )
+        self._auth_token = (
+            auth_token.strip() if isinstance(auth_token, str) and auth_token.strip() else None
+        )
+        self._cookie = cookie.strip() if isinstance(cookie, str) and cookie.strip() else None
         self._allow_non_standard_ports = allow_non_standard_ports
         self._max_redirect_hops = max_redirect_hops
         self._max_file_size_bytes = max_file_size_bytes
         self._request_timeout_seconds = request_timeout_seconds
+        self._status_timeout_seconds = status_timeout_seconds
         self._download_timeout_seconds = download_timeout_seconds
         self._http_client = http_client
         self._clients_by_loop: dict[int, httpx.AsyncClient] = {}
@@ -299,159 +452,247 @@ class DiskWalaProvider(BaseProviderAdapter):
                     await client.aclose()
         self._clients_by_loop.clear()
 
-    async def _get_with_ssrf_redirects(
-        self,
-        client: httpx.AsyncClient,
-        url: str,
-    ) -> tuple[ValidatedTarget, httpx.Response]:
+    def _has_telethon_session(self) -> bool:
+        return bool(self._session and self._app_id > 0 and self._api_hash)
+
+    def invalidate_cached_token(self) -> None:
+        """Evict cached Telethon Mini App token for this provider's session."""
+        if not self._session:
+            return
+        key = _token_cache_key(
+            session_str=self._session,
+            app_id=self._app_id,
+            bot_username=self._bot_username,
+            app_short_name=self._app_short_name,
+        )
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE.pop(key, None)
+
+    async def _get_auth_token(self, *, force_refresh: bool = False) -> str | None:
+        if self._auth_token:
+            return self._auth_token
+        if not self._has_telethon_session():
+            return None
+
+        assert self._session is not None
+        assert self._api_hash is not None
+        key = _token_cache_key(
+            session_str=self._session,
+            app_id=self._app_id,
+            bot_username=self._bot_username,
+            app_short_name=self._app_short_name,
+        )
+        now = time.monotonic()
+        if not force_refresh:
+            with _TOKEN_CACHE_LOCK:
+                cached = _TOKEN_CACHE.get(key)
+                if cached is not None and cached[1] > now:
+                    return cached[0]
+
+        token = await asyncio.to_thread(
+            _run_telethon_token_sync,
+            session_str=self._session,
+            app_id=self._app_id,
+            api_hash=self._api_hash,
+            bot_username=self._bot_username,
+            app_short_name=self._app_short_name,
+        )
+        with _TOKEN_CACHE_LOCK:
+            _TOKEN_CACHE[key] = (token, time.monotonic() + _TOKEN_CACHE_TTL_SECONDS)
+        return token
+
+    def _build_api_headers(self, token: str | None) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "X-Bot-Id": "diskwala",
+            "Origin": "https://miniapp.diskwala.net",
+            "Referer": "https://miniapp.diskwala.net/",
+            "User-Agent": "Mozilla/5.0",
+            "Accept": "application/json, text/plain, */*",
+        }
+        if token:
+            headers["Authorization"] = (
+                token if token.lower().startswith("bearer ") else f"Bearer {token}"
+            )
+        if self._cookie:
+            headers["Cookie"] = self._cookie
+        return headers
+
+    def _map_api_error(self, msg: str, *, default_code: ErrorCode) -> MediaSaveoError:
+        lowered = msg.lower()
+        if any(tok in lowered for tok in ("unauth", "token", "login", "forbidden", "expired auth")):
+            return MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                "DiskWala rejected authentication.",
+            )
+        if any(tok in lowered for tok in ("not found", "invalid link", "deleted", "expired")):
+            return MediaSaveoError(
+                ErrorCode.NO_MEDIA_FOUND,
+                "DiskWala link is invalid or expired.",
+                user_message="This DiskWala link is invalid, expired, or has been removed.",
+            )
+        return MediaSaveoError(default_code, redact_sensitive_text(msg) or "DiskWala API error.")
+
+    async def _validated_api_url(self, path_and_query: str) -> ValidatedTarget:
+        full_url = f"{self._api_base_url}{path_and_query}"
         target = await validate_url(
-            url,
+            full_url,
             allow_non_standard_ports=self._allow_non_standard_ports,
         )
-        current_url = target.url
-        for hop in range(1, self._max_redirect_hops + 2):
-            if self._proxy_url is None:
-                await verify_pinned_ip(target)
-            headers = dict(DEFAULT_BROWSER_HEADERS)
-            response = await client.get(
-                current_url,
-                headers=headers,
-                follow_redirects=False,
-            )
-            if response.is_redirect and "location" in response.headers:
-                target = await validate_redirect_hop(
-                    response.headers["location"],
-                    current_url,
-                    hop_count=hop,
-                    max_hops=self._max_redirect_hops,
-                    allow_non_standard_ports=self._allow_non_standard_ports,
-                )
-                current_url = target.url
-                continue
-            return target, response
-        raise SSRFError("TOO_MANY_REDIRECTS", "Exceeded maximum redirect hops.")
+        if self._proxy_url is None:
+            await verify_pinned_ip(target)
+        return target
 
-    def _check_http_errors(self, status_code: int, body_lower: str) -> None:
-        if status_code in {401, 403}:
-            raise MediaSaveoError(
-                ErrorCode.ACCESS_RESTRICTED,
-                f"DiskWala returned HTTP {status_code}.",
-            )
-        if status_code in {404, 410}:
-            raise MediaSaveoError(
-                ErrorCode.NO_MEDIA_FOUND,
-                f"DiskWala link not found (HTTP {status_code}).",
-                user_message="This DiskWala link is invalid, expired, or has been removed.",
-            )
-        if status_code == 429 or status_code >= 500:
-            raise MediaSaveoError(
-                ErrorCode.SOURCE_UNAVAILABLE,
-                f"DiskWala upstream unavailable (HTTP {status_code}).",
-            )
-        if status_code >= 400:
-            raise MediaSaveoError(
-                ErrorCode.SOURCE_UNAVAILABLE,
-                f"DiskWala returned HTTP {status_code}.",
-            )
-        if any(marker in body_lower for marker in _RESTRICTED_MARKERS):
-            raise MediaSaveoError(
-                ErrorCode.ACCESS_RESTRICTED,
-                "DiskWala indicated private or verification-gated content.",
-            )
-        if any(marker in body_lower for marker in _EXPIRED_MARKERS):
-            raise MediaSaveoError(
-                ErrorCode.NO_MEDIA_FOUND,
-                "DiskWala indicated file is expired or deleted.",
-                user_message="This DiskWala link is invalid, expired, or has been removed.",
-            )
-
-    def _parse_discovery_response(
+    async def _post_download_d(
         self,
-        *,
-        response: httpx.Response,
-        page_url: str,
-    ) -> tuple[str, str, int | None, str | None]:
-        """Extract (media_url, title, size_bytes, thumbnail_url) from JSON or HTML."""
-        content_type = response.headers.get("content-type", "").lower()
-        body_text = response.text
-        body_lower = body_text[:8192].lower()
-
-        self._check_http_errors(response.status_code, body_lower)
-
-        media_url: str | None = None
-        title: str | None = None
-        size_bytes: int | None = None
-        thumbnail_url: str | None = None
-
-        if "application/json" in content_type or body_text.lstrip().startswith("{"):
-            with contextlib.suppress(ValueError):
-                payload = json.loads(body_text)
-                if isinstance(payload, dict) and payload.get("status") is False:
-                    msg = str(payload.get("message") or payload.get("error") or "").lower()
-                    if any(tok in msg for tok in ("private", "auth", "verify", "forbidden")):
-                        raise MediaSaveoError(
-                            ErrorCode.ACCESS_RESTRICTED, "DiskWala access denied."
-                        )
-                    raise MediaSaveoError(
-                        ErrorCode.NO_MEDIA_FOUND,
-                        "DiskWala API returned status=false.",
-                        user_message="This DiskWala link is invalid, expired, or has been removed.",
-                    )
-                media_url, title, size_bytes = _walk_json_for_media(payload)
-
-        if media_url is None:
-            next_match = _NEXT_DATA_RE.search(body_text)
-            if next_match:
-                with contextlib.suppress(ValueError):
-                    next_payload = json.loads(next_match.group(1))
-                    media_url, next_title, next_size = _walk_json_for_media(next_payload)
-                    title = title or next_title
-                    size_bytes = size_bytes or next_size
-
-        meta = _extract_meta_map(body_text)
-        thumbnail_url = meta.get("og:image") or meta.get("twitter:image")
-        if not title:
-            title = meta.get("og:title") or meta.get("twitter:title")
-        if not title:
-            tmatch = _TITLE_TAG_RE.search(body_text)
-            if tmatch:
-                title = html_lib.unescape(re.sub(r"\s+", " ", tmatch.group(1)).strip())
-
-        if media_url is None:
-            for mkey in ("og:video:secure_url", "og:video:url", "og:video"):
-                candidate = meta.get(mkey)
-                if candidate:
-                    media_url = urljoin(page_url, candidate)
-                    break
-
-        if media_url is None:
-            src_match = _VIDEO_SRC_RE.search(body_text)
-            if src_match:
-                media_url = urljoin(page_url, html_lib.unescape(src_match.group(1)))
-
-        if media_url is None:
-            json_match = _JSON_MEDIA_URL_RE.search(body_text)
-            if json_match:
-                media_url = json_match.group(1).replace("\\/", "/")
-
-        if not media_url:
+        client: httpx.AsyncClient,
+        link: str,
+        token: str | None,
+    ) -> tuple[int, Any]:
+        target = await self._validated_api_url("/download/d")
+        resp = await client.post(
+            target.url,
+            json={"link": link},
+            headers=self._build_api_headers(token),
+        )
+        if resp.status_code in {401, 403, 404, 410} or resp.status_code >= 400:
+            return resp.status_code, None
+        try:
+            raw_json = resp.json()
+        except ValueError as exc:
             raise MediaSaveoError(
-                ErrorCode.NO_MEDIA_FOUND,
-                "No downloadable media URL found in DiskWala response.",
-            )
+                ErrorCode.SOURCE_UNAVAILABLE,
+                "DiskWala download/d returned invalid JSON.",
+            ) from exc
+        return resp.status_code, _decrypt_diskwala_response(raw_json, aes_key_hex=self._aes_key_hex)
 
-        clean_title = title or f"DiskWala {extract_diskwala_id(page_url) or 'Video'}"
-        return media_url, clean_title[:512], size_bytes, thumbnail_url
+    async def _get_status_once(
+        self,
+        client: httpx.AsyncClient,
+        encoded_link: str,
+        token: str | None,
+    ) -> tuple[int, Any]:
+        target = await self._validated_api_url(f"/status?link={encoded_link}")
+        resp = await client.get(
+            target.url,
+            headers=self._build_api_headers(token),
+        )
+        if resp.status_code >= 400:
+            return resp.status_code, None
+        try:
+            raw_json = resp.json()
+        except ValueError as exc:
+            raise MediaSaveoError(
+                ErrorCode.SOURCE_UNAVAILABLE,
+                "DiskWala status returned invalid JSON.",
+            ) from exc
+        return resp.status_code, _decrypt_diskwala_response(raw_json, aes_key_hex=self._aes_key_hex)
 
     async def discover(self, url: str, *, max_items: int = 25) -> DiscoveryResult:
         _ = max_items
         if not is_diskwala_url(url):
             raise MediaSaveoError(ErrorCode.INVALID_URL, "Not a supported DiskWala URL.")
 
+        if not self._has_telethon_session() and not self._auth_token and not self._cookie:
+            missing_auth_msg = (
+                "This DiskWala file requires a configured DiskWala user session or "
+                "authenticated token."
+            )
+            raise MediaSaveoError(
+                ErrorCode.ACCESS_RESTRICTED,
+                missing_auth_msg,
+                user_message=missing_auth_msg,
+            )
+
         try:
             norm = normalize_url(url)
             client = self._acquire_client()
-            target, response = await self._get_with_ssrf_redirects(client, norm.normalized_url)
+            token = await self._get_auth_token()
+
+            # 1. POST /download/d (invalidate & retry once on 401/403 when Telethon session is used)
+            status_code, init_data = await self._post_download_d(client, norm.normalized_url, token)
+            if status_code in {401, 403} and self._has_telethon_session():
+                self.invalidate_cached_token()
+                token = await self._get_auth_token(force_refresh=True)
+                status_code, init_data = await self._post_download_d(
+                    client, norm.normalized_url, token
+                )
+
+            if status_code in {401, 403}:
+                raise MediaSaveoError(
+                    ErrorCode.ACCESS_RESTRICTED,
+                    f"DiskWala download/d returned HTTP {status_code}.",
+                )
+            if status_code in {404, 410}:
+                raise MediaSaveoError(
+                    ErrorCode.NO_MEDIA_FOUND,
+                    f"DiskWala link not found (HTTP {status_code}).",
+                    user_message="This DiskWala link is invalid, expired, or has been removed.",
+                )
+            if status_code >= 400:
+                raise MediaSaveoError(
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    f"DiskWala download/d returned HTTP {status_code}.",
+                )
+            if isinstance(init_data, dict) and init_data.get("ok") is False:
+                err_msg = str(init_data.get("error") or init_data.get("message") or "")
+                raise self._map_api_error(err_msg, default_code=ErrorCode.SOURCE_UNAVAILABLE)
+
+            # 2. Poll GET /status?link=... with adaptive backoff
+            encoded_link = quote(norm.normalized_url, safe="")
+            deadline = time.monotonic() + self._status_timeout_seconds
+            poll_delay = 0.5
+            resolved_payload: dict[str, Any] | None = None
+
+            while True:
+                st_code, st_data = await self._get_status_once(client, encoded_link, token)
+                if st_code in {401, 403} and self._has_telethon_session():
+                    self.invalidate_cached_token()
+                    token = await self._get_auth_token(force_refresh=True)
+                    st_code, st_data = await self._get_status_once(client, encoded_link, token)
+
+                if st_code in {401, 403}:
+                    raise MediaSaveoError(
+                        ErrorCode.ACCESS_RESTRICTED,
+                        f"DiskWala status returned HTTP {st_code}.",
+                    )
+                if st_code in {404, 410}:
+                    raise MediaSaveoError(
+                        ErrorCode.NO_MEDIA_FOUND,
+                        f"DiskWala status returned HTTP {st_code}.",
+                        user_message="This DiskWala link is invalid, expired, or has been removed.",
+                    )
+                if st_code >= 400:
+                    raise MediaSaveoError(
+                        ErrorCode.SOURCE_UNAVAILABLE,
+                        f"DiskWala status returned HTTP {st_code}.",
+                    )
+
+                if isinstance(st_data, dict):
+                    if isinstance(st_data.get("file"), dict):
+                        st_data = {
+                            **st_data,
+                            "file": _decrypt_diskwala_response(
+                                st_data["file"], aes_key_hex=self._aes_key_hex
+                            ),
+                        }
+                    state = str(st_data.get("status") or "").strip().lower()
+                    if state == "error" or st_data.get("ok") is False:
+                        err_msg = str(st_data.get("error") or st_data.get("message") or "")
+                        raise self._map_api_error(err_msg, default_code=ErrorCode.NO_MEDIA_FOUND)
+                    if state == "done":
+                        resolved_payload = st_data
+                        break
+
+                if time.monotonic() >= deadline:
+                    raise MediaSaveoError(
+                        ErrorCode.JOB_TIMEOUT,
+                        "DiskWala status polling timed out.",
+                    )
+                await asyncio.sleep(poll_delay)
+                poll_delay = min(2.0, poll_delay * 1.5)
+
+        except MediaSaveoError:
+            raise
         except SSRFError as exc:
             code = (
                 ErrorCode.INVALID_URL
@@ -474,28 +715,60 @@ class DiskWalaProvider(BaseProviderAdapter):
                 redact_sensitive_text(str(exc)),
             ) from exc
 
-        media_url, title, size_bytes, thumb_url = self._parse_discovery_response(
-            response=response,
-            page_url=target.url,
+        file_obj = (
+            resolved_payload.get("file")
+            if isinstance(resolved_payload, dict) and isinstance(resolved_payload.get("file"), dict)
+            else resolved_payload or {}
         )
+        assert isinstance(file_obj, dict)
+
+        download_url: str | None = None
+        for key in ("downloadUrl", "download_url", "url", "link", "dlink"):
+            cand = file_obj.get(key) or (resolved_payload or {}).get(key)
+            if isinstance(cand, str) and cand.strip().startswith(("http://", "https://")):
+                download_url = cand.strip()
+                break
+
+        if not download_url:
+            raise MediaSaveoError(
+                ErrorCode.NO_MEDIA_FOUND,
+                "DiskWala status completed without a download URL.",
+            )
 
         try:
             validated_media = await validate_url(
-                media_url,
+                download_url,
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
         except SSRFError as exc:
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
+        size_bytes = _parse_size_bytes(
+            file_obj.get("size") or file_obj.get("fileSize") or (resolved_payload or {}).get("size")
+        )
         if size_bytes is not None and size_bytes > self._max_file_size_bytes:
             raise MediaSaveoError(
                 ErrorCode.FILE_TOO_LARGE,
                 f"DiskWala file size {size_bytes} exceeds limit.",
             )
 
-        ext = _guess_extension(validated_media.url)
+        raw_name = (
+            file_obj.get("name")
+            or file_obj.get("fileName")
+            or file_obj.get("filename")
+            or file_obj.get("title")
+            or (resolved_payload or {}).get("filename")
+        )
+        file_id = extract_diskwala_id(norm.normalized_url)
+        clean_title = (
+            str(raw_name).strip()[:512]
+            if isinstance(raw_name, str) and raw_name.strip()
+            else f"DiskWala {file_id or 'Video'}"
+        )
+        ext = _guess_extension(validated_media.url, filename=clean_title)
         output_kind, is_audio = _EXT_TO_OUTPUT.get(ext, (OutputKind.VIDEO_MP4, False))
         fmt_ext = ext.lstrip(".")
+
         fmt = MediaFormat(
             format_id="diskwala_best",
             format_signature=f"diskwala_{fmt_ext}",
@@ -509,11 +782,10 @@ class DiskWalaProvider(BaseProviderAdapter):
         )
         item = MediaItem(
             item_index=0,
-            source_id=extract_diskwala_id(norm.normalized_url),
-            title=title,
+            source_id=file_id,
+            title=clean_title,
             source_url=norm.normalized_url,
             webpage_url=norm.normalized_url,
-            thumbnail_url=thumb_url,
             uploader="DiskWala",
             formats=[fmt],
         )
@@ -564,8 +836,12 @@ class DiskWalaProvider(BaseProviderAdapter):
             for hop in range(1, self._max_redirect_hops + 2):
                 if self._proxy_url is None:
                     await verify_pinned_ip(target)
-                headers = dict(DEFAULT_BROWSER_HEADERS)
-                headers["Referer"] = request.source_url
+                headers: dict[str, str] = {
+                    "User-Agent": "Mozilla/5.0",
+                    "Referer": "https://miniapp.diskwala.net/",
+                }
+                if self._cookie:
+                    headers["Cookie"] = self._cookie
                 async with client.stream(
                     "GET",
                     current_url,

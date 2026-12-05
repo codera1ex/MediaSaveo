@@ -218,6 +218,15 @@ async def run_bot() -> None:
 
     diskwala_provider = DiskWalaProvider(
         proxy_url=settings.operator_diskwala_proxy_url,
+        api_base_url=settings.operator_diskwala_api_base_url,
+        session=settings.operator_diskwala_session,
+        app_id=settings.operator_diskwala_app_id,
+        api_hash=settings.operator_diskwala_api_hash,
+        bot_username=settings.operator_diskwala_bot_username,
+        app_short_name=settings.operator_diskwala_app_short_name,
+        aes_key_hex=settings.operator_diskwala_aes_key_hex,
+        auth_token=settings.operator_diskwala_auth_token,
+        cookie=settings.operator_diskwala_cookie,
         allow_non_standard_ports=settings.allow_non_standard_ports,
         max_redirect_hops=settings.max_redirect_hops,
         max_file_size_bytes=settings.max_file_size_bytes,

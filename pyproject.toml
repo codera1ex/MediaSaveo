@@ -21,6 +21,7 @@ dependencies = [
     "gallery-dl>=1.27.0",
     "httpx>=0.27.0,<1.0.0",
     "telethon>=1.36.0,<2.0.0",
+    "cryptography>=42.0.0",
 ]
 
 [project.optional-dependencies]

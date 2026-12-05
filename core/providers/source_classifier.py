@@ -38,6 +38,7 @@ _KNOWN_OTHER_PLATFORMS: dict[str, str] = {
     "diskwala.net": "DiskWala",
     "diskwala.org": "DiskWala",
     "diskwala.co": "DiskWala",
+    "miniapp.diskwala.net": "DiskWala",
     "dwlink.in": "DiskWala",
 }
 
