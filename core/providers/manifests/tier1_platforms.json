@@ -68,5 +68,15 @@
     "requires_browser": false,
     "status": "verified",
     "ie_name": "TwitchClips"
+  },
+  {
+    "provider_id": "diskwala",
+    "display_name": "DiskWala",
+    "tier": "tier1",
+    "domains": ["diskwala.com", "diskwala.in", "diskwala.net", "diskwala.org", "diskwala.co", "dwlink.in"],
+    "capabilities": ["video", "audio", "image"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "DiskWala"
   }
 ]

@@ -16,6 +16,7 @@ from core.logging import (
     get_logger,
 )
 from core.providers.direct_media_adapter import DirectMediaAdapter
+from core.providers.diskwala_provider import DiskWalaProvider
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
@@ -227,6 +228,13 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
 
+    diskwala_provider = DiskWalaProvider(
+        proxy_url=settings.operator_diskwala_proxy_url,
+        allow_non_standard_ports=settings.allow_non_standard_ports,
+        max_redirect_hops=settings.max_redirect_hops,
+        max_file_size_bytes=settings.max_file_size_bytes,
+        download_timeout_seconds=settings.download_timeout_seconds,
+    )
     registry = ProviderRegistry(
         [
             DirectMediaAdapter(
@@ -234,6 +242,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                 max_redirect_hops=settings.max_redirect_hops,
                 max_file_size_bytes=settings.max_file_size_bytes,
             ),
+            diskwala_provider,
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
                 operator_po_token=(
@@ -310,6 +319,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
         if in_flight:
             with contextlib.suppress(Exception):
                 await asyncio.gather(*in_flight, return_exceptions=True)
+        await diskwala_provider.aclose()
         await close_shared_http_client()
         await close_redis_client()
         await engine.dispose()

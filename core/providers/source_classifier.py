@@ -33,6 +33,12 @@ _KNOWN_OTHER_PLATFORMS: dict[str, str] = {
     "fb.watch": "Facebook",
     "dailymotion.com": "Dailymotion",
     "soundcloud.com": "SoundCloud",
+    "diskwala.com": "DiskWala",
+    "diskwala.in": "DiskWala",
+    "diskwala.net": "DiskWala",
+    "diskwala.org": "DiskWala",
+    "diskwala.co": "DiskWala",
+    "dwlink.in": "DiskWala",
 }
 
 SAFETY_AUTODELETE_SECONDS = 60

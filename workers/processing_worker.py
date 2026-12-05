@@ -39,6 +39,7 @@ from core.logging import (
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace, resolve_fast_temp_root, sanitize_filename
 from core.providers.direct_media_adapter import DirectMediaAdapter
+from core.providers.diskwala_provider import DiskWalaProvider
 from core.providers.format_normalizer import select_fallback_format, select_group_auto_format
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
@@ -949,6 +950,13 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
         max_file_size_bytes=settings.max_file_size_bytes,
         enable_cache_persistence=True,
     )
+    diskwala_provider = DiskWalaProvider(
+        proxy_url=settings.operator_diskwala_proxy_url,
+        allow_non_standard_ports=settings.allow_non_standard_ports,
+        max_redirect_hops=settings.max_redirect_hops,
+        max_file_size_bytes=settings.max_file_size_bytes,
+        download_timeout_seconds=settings.download_timeout_seconds,
+    )
     registry = ProviderRegistry(
         [
             DirectMediaAdapter(
@@ -956,6 +964,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 max_redirect_hops=settings.max_redirect_hops,
                 max_file_size_bytes=settings.max_file_size_bytes,
             ),
+            diskwala_provider,
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
                 operator_po_token=(
@@ -1048,6 +1057,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
         if mtproto is not None:
             await mtproto.close()
         await bot.session.close()
+        await diskwala_provider.aclose()
         await close_shared_http_client()
         await close_redis_client()
         await engine.dispose()
