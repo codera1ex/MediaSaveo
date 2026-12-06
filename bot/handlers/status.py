@@ -4,6 +4,7 @@ from aiogram import Router
 from aiogram.filters import Command
 from aiogram.types import Message
 
+from bot.keyboards.common import build_status_keyboard
 from bot.services.job_facade import BotJobService
 from bot.ui.messages import build_status_card
 
@@ -19,11 +20,11 @@ async def handle_status(
     if message.from_user is None:
         return
     if job_service is None:
-        await message.answer(build_status_card([]))
+        await message.answer(build_status_card([]), reply_markup=build_status_keyboard())
         return
 
     jobs = await job_service.list_user_jobs(user_id=message.from_user.id)
-    await message.answer(build_status_card(jobs))
+    await message.answer(build_status_card(jobs), reply_markup=build_status_keyboard())
 
 
 @router.message(Command("cancel"))

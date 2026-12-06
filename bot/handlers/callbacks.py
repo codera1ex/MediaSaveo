@@ -10,7 +10,6 @@ from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, LinkPreviewOptions, Message
 
 from bot.keyboards.media import (
-    build_cancel_keyboard,
     build_format_keyboard,
     build_multi_item_keyboard,
 )
@@ -21,7 +20,8 @@ from bot.ui.messages import (
     build_multi_item_page_card,
     build_single_item_card,
 )
-from bot.ui.progress import ProgressStage, format_progress_text
+from bot.ui.progress import format_wait_text
+from bot.ui.visuals import safe_edit_message
 from core.errors.taxonomy import MediaSaveoError
 from core.logging import bind_request_context, clear_request_context
 
@@ -57,18 +57,13 @@ async def _safe_edit_callback_message(
     reply_markup: InlineKeyboardMarkup | None = None,
     link_preview_options: LinkPreviewOptions | None = None,
 ) -> None:
-    """Edit callback status message safely, ignoring no-op edits and network hiccups."""
-    with contextlib.suppress(TelegramBadRequest, TelegramNetworkError):
-        if link_preview_options is not None:
-            await message.edit_text(
-                text,
-                reply_markup=reply_markup,
-                link_preview_options=link_preview_options,
-            )
-        elif reply_markup is not None:
-            await message.edit_text(text, reply_markup=reply_markup)
-        else:
-            await message.edit_text(text)
+    """Edit callback status message safely across text/caption and network hiccups."""
+    await safe_edit_message(
+        message,
+        text,
+        reply_markup=reply_markup,
+        link_preview_options=link_preview_options,
+    )
 
 
 @router.callback_query(F.data.startswith("cb:"))
@@ -161,15 +156,7 @@ async def _dispatch_callback_payload(
             with contextlib.suppress(Exception):
                 action_kind = "upload_audio" if fmt_sig == "mp3_audio" else "upload_video"
                 _fire_bg_cb(bot_obj.send_chat_action(chat_id=message.chat.id, action=action_kind))
-        status_msg = await message.answer(
-            format_progress_text(
-                stage=ProgressStage.DOWNLOADING,
-                detail="Preparing Audio (MP3)..."
-                if fmt_sig == "mp3_audio"
-                else "Preparing Best HD...",
-                percent=0.0,
-            )
-        )
+        status_msg = await message.answer(format_wait_text())
         try:
             enqueue_direct = getattr(job_service, "enqueue_direct_download", None)
             if callable(enqueue_direct):
@@ -252,26 +239,10 @@ async def _dispatch_callback_payload(
             await _safe_answer_callback(callback, "Invalid format selection.", show_alert=False)
             return
 
-        item = next(
-            (it for it in discovery.items if it.item_index == payload.item_index),
-            None,
-        )
-        title = item.title if item else None
-        wait_text = format_progress_text(
-            stage=ProgressStage.DOWNLOADING,
-            title=title,
-            percent=0.0,
-        )
-        wait_kb = await build_cancel_keyboard(
-            store=callback_store,
-            user_id=payload.user_id,
-            job_id=payload.job_id,
-        )
-
         await _safe_edit_callback_message(
             message,
-            wait_text,
-            reply_markup=wait_kb,
+            format_wait_text(),
+            reply_markup=None,
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         try:

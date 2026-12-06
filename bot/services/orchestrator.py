@@ -44,6 +44,8 @@ class OrchestratorJobService:
         discovery_cache_ttl_seconds: int = 900,
         enable_discovery_cache: bool = True,
         allow_non_standard_ports: bool = False,
+        referral_bonus_requests_per_ref: int = 2,
+        referral_max_bonus_requests: int = 20,
     ) -> None:
         self._user_repo = user_repo
         self._job_repo = job_repo
@@ -56,6 +58,9 @@ class OrchestratorJobService:
         self._discovery_cache_ttl_seconds = discovery_cache_ttl_seconds
         self._enable_discovery_cache = enable_discovery_cache
         self._allow_non_standard_ports = allow_non_standard_ports
+        self._referral_bonus_requests_per_ref = max(0, referral_bonus_requests_per_ref)
+        self._referral_max_bonus_requests = max(0, referral_max_bonus_requests)
+        self._referral_bonus_cache: dict[int, tuple[float, int]] = {}
         self._discovery_ms_by_job: dict[str, float] = {}
         self._discovery_timings_by_job: dict[str, tuple[str, float, float, float]] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -107,12 +112,39 @@ class OrchestratorJobService:
                 if inspect.isawaitable(res):
                     await res
 
+    async def _get_effective_rate_limit(self, user_id: int) -> int:
+        base = self._rate_limit_requests
+        if self._referral_bonus_requests_per_ref <= 0 or self._referral_max_bonus_requests <= 0:
+            return base
+        now = time.monotonic()
+        cached = self._referral_bonus_cache.get(user_id)
+        if cached is not None and (now - cached[0]) < 60.0:
+            bonus_count = cached[1]
+        else:
+            bonus_count = 0
+            get_bonus = getattr(self._user_repo, "get_referral_bonus", None)
+            if callable(get_bonus):
+                with contextlib.suppress(Exception):
+                    res = get_bonus(user_id)
+                    raw_val = await res if inspect.isawaitable(res) else res
+                    if isinstance(raw_val, int):
+                        bonus_count = max(0, raw_val)
+            if len(self._referral_bonus_cache) >= 2000:
+                self._referral_bonus_cache.clear()
+            self._referral_bonus_cache[user_id] = (now, bonus_count)
+        extra = min(
+            bonus_count * self._referral_bonus_requests_per_ref,
+            self._referral_max_bonus_requests,
+        )
+        return base + extra
+
     async def _check_rate_limit_and_backpressure(self, user_id: int) -> None:
+        effective_limit = await self._get_effective_rate_limit(user_id)
         rate_fn = getattr(self._queue, "check_user_rate_limit", None)
         if callable(rate_fn):
             res = rate_fn(
                 user_id=user_id,
-                max_requests=self._rate_limit_requests,
+                max_requests=effective_limit,
                 window_seconds=self._rate_limit_window_seconds,
             )
             allowed = await res if inspect.isawaitable(res) else res
@@ -221,25 +253,30 @@ class OrchestratorJobService:
     ) -> tuple[str, DiscoveryResult]:
         _ = prefer_audio
         t_start = time.perf_counter()
-        await self._check_rate_limit_and_backpressure(user_id)
-        await self._user_repo.upsert_user(user_id)
-
         t_val = time.perf_counter()
-        try:
-            await validate_url(
-                url,
-                allow_non_standard_ports=self._allow_non_standard_ports,
-            )
-            norm = normalize_url(url)
-        except SSRFError as exc:
-            code = (
-                ErrorCode.INVALID_URL
-                if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
-                else ErrorCode.UNSAFE_DESTINATION
-            )
-            raise MediaSaveoError(code, str(exc)) from exc
-        except ValueError as exc:
-            raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
+
+        async def _validate_and_normalize() -> Any:
+            try:
+                await validate_url(
+                    url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+                return normalize_url(url)
+            except SSRFError as exc:
+                code = (
+                    ErrorCode.INVALID_URL
+                    if exc.reason_code in {"INVALID_URL", "INVALID_SCHEME"}
+                    else ErrorCode.UNSAFE_DESTINATION
+                )
+                raise MediaSaveoError(code, str(exc)) from exc
+            except ValueError as exc:
+                raise MediaSaveoError(ErrorCode.INVALID_URL, str(exc)) from exc
+
+        _, _, norm = await asyncio.gather(
+            self._check_rate_limit_and_backpressure(user_id),
+            self._user_repo.upsert_user(user_id),
+            _validate_and_normalize(),
+        )
         validate_ms = round((time.perf_counter() - t_val) * 1000.0, 2)
 
         await self.supersede_user_jobs(user_id=user_id)

@@ -20,6 +20,14 @@ class ProgressStage(StrEnum):
     UPLOADING = "Uploading"
 
 
+PLEASE_WAIT_TEXT = "⏳ <b>Please wait...</b>"
+
+
+def format_wait_text() -> str:
+    """Return the calm, minimal active-processing wait message."""
+    return PLEASE_WAIT_TEXT
+
+
 def render_progress_bar(percent: float | None, width: int = 10) -> str:
     """Render a compact Unicode progress bar."""
     if percent is None:

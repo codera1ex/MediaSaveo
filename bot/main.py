@@ -16,7 +16,7 @@ from bot.dispatcher import create_dispatcher
 from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
-from bot.ui.progress import ProgressStage, ThrottledProgressUpdater
+from bot.ui.progress import ProgressStage, ThrottledProgressUpdater, format_wait_text
 from bot.ui.stickers import send_optional_sticker
 from core.config import Settings, get_settings
 from core.logging import configure_logging, get_logger
@@ -118,11 +118,10 @@ async def _progress_listener(
                     updaters[event.job_id] = updater
 
                 mapped_stage = stage_map.get(event.stage, ProgressStage.DOWNLOADING)
-                await updater.update(
+                await updater.update_rendered(
                     stage=mapped_stage,
-                    title=event.title,
-                    percent=event.percent,
-                    detail=event.detail,
+                    text=format_wait_text(),
+                    reply_markup=None,
                 )
         except asyncio.CancelledError:
             raise
@@ -270,6 +269,8 @@ async def run_bot() -> None:
         discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
         enable_discovery_cache=True,
         allow_non_standard_ports=settings.allow_non_standard_ports,
+        referral_bonus_requests_per_ref=settings.referral_bonus_requests_per_ref,
+        referral_max_bonus_requests=settings.referral_max_bonus_requests,
     )
 
     force_join_service = ForceJoinService(

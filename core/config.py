@@ -52,12 +52,18 @@ class Settings(BaseSettings):
     admin_user_ids: AdminIdList = Field(default_factory=list)
     admin_alert_chat_id: int | None = None
 
-    # Force-Join Channel Gate & Optional Stickers
+    # Force-Join Channel Gate & Optional Visual Assets / Stickers
     force_join_channel_id: str | None = None
     force_join_channel_url: str | None = None
     sticker_welcome_id: str | None = None
     sticker_locked_id: str | None = None
     sticker_success_id: str | None = None
+    welcome_banner_path: Path | None = None
+    welcome_banner_url: str | None = None
+    menu_banner_path: Path | None = None
+    menu_banner_url: str | None = None
+    bot_dp_path: Path | None = None
+    bot_dp_url: str | None = None
 
     # PostgreSQL & Redis
     database_url: str = "postgresql+asyncpg://mediasaveo:change_me@localhost:5432/mediasaveo"
@@ -86,6 +92,8 @@ class Settings(BaseSettings):
     singleflight_wait_seconds: float = Field(default=15.0, ge=0.0, le=120.0)
     user_rate_limit_requests: int = Field(default=10, ge=1)
     user_rate_limit_window_seconds: int = Field(default=60, ge=1)
+    referral_bonus_requests_per_ref: int = Field(default=2, ge=0, le=20)
+    referral_max_bonus_requests: int = Field(default=20, ge=0, le=100)
     download_timeout_seconds: int = Field(default=900, ge=30)
     ffmpeg_timeout_seconds: int = Field(default=600, ge=30)
     playwright_timeout_seconds: int = Field(default=45, ge=5)
@@ -137,6 +145,9 @@ class Settings(BaseSettings):
         "sticker_welcome_id",
         "sticker_locked_id",
         "sticker_success_id",
+        "welcome_banner_url",
+        "menu_banner_url",
+        "bot_dp_url",
         "ytdlp_external_downloader",
         "operator_po_token",
         "operator_youtube_proxy_url",
@@ -155,7 +166,13 @@ class Settings(BaseSettings):
             return cleaned
         return value
 
-    @field_validator("operator_cookies_path", mode="before")
+    @field_validator(
+        "operator_cookies_path",
+        "welcome_banner_path",
+        "menu_banner_path",
+        "bot_dp_path",
+        mode="before",
+    )
     @classmethod
     def _empty_path_to_none(cls, value: Any) -> Any:
         if isinstance(value, str):

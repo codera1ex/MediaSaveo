@@ -1,4 +1,4 @@
-"""Telegram UI message templates (HTML formatted, compact, dark-mode friendly)."""
+"""Dark-matte glassmorphic HTML message builders for Media Saveo."""
 
 from html import escape
 
@@ -7,9 +7,9 @@ from core.contracts.media import DiscoveryResult, MediaItem
 
 
 def format_duration(seconds: int | None) -> str:
-    """Format seconds into MM:SS or HH:MM:SS."""
+    """Format duration seconds as MM:SS or HH:MM:SS."""
     if seconds is None or seconds < 0:
-        return "--:--"
+        return "Live / Unknown"
     mins, secs = divmod(seconds, 60)
     hours, mins = divmod(mins, 60)
     if hours > 0:
@@ -17,117 +17,173 @@ def format_duration(seconds: int | None) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def build_start_message(first_name: str | None) -> str:
-    """Return the /start welcome card formatted in crisp Telegram HTML."""
-    safe_name = escape(first_name) if first_name else "there"
+def build_start_message(first_name: str | None = None) -> str:
+    """Build the dark-matte glassmorphic welcome card."""
+    greeting = f"Hey <b>{escape(first_name)}</b>" if first_name else "Welcome"
     return (
-        f"✨ <b>Media Saveo Bot</b>\n"
-        f"Welcome, <b>{safe_name}</b>.\n\n"
+        "<b>Media Saveo Bot</b>  ·  <code>HD Engine</code>\n"
+        f"{greeting} — drop any public media link and receive clean video, audio, or files.\n\n"
         "<blockquote>"
-        "Paste any public video, audio, or photo link to inspect formats "
-        "and receive it directly in Telegram (up to <code>2 GB</code>)."
+        "<b>Supported Platforms</b>\n"
+        "• YouTube, Shorts, Reels &amp; TikTok\n"
+        "• Instagram, X (Twitter) &amp; Pinterest\n"
+        "• TeraBox (<code>1h auto-delete</code>) &amp; Direct Links"
         "</blockquote>\n\n"
-        "<b>Commands</b>\n"
-        "• <code>/dl &lt;url&gt;</code> — Download video or album\n"
-        "• <code>/audio &lt;url&gt;</code> — Quick MP3 extraction\n"
-        "• <code>/status</code> · <code>/cancel</code> · <code>/help</code>"
+        "<blockquote>"
+        "<b>Quick Actions</b>\n"
+        "<code>Paste URL</code> — Choose quality &amp; format\n"
+        "<code>/audio &lt;url&gt;</code> — Fast MP3 audio extraction\n"
+        "<code>/status</code> — Check your active queue"
+        "</blockquote>"
     )
 
 
 def build_help_message() -> str:
-    """Return the /help usage guide formatted in clean Telegram HTML."""
+    """Build the scannable command & workflow guide card."""
     return (
-        "📘 <b>Media Saveo — Help &amp; Usage</b>\n\n"
-        "<b>How it works</b>\n"
-        "1. Send any public webpage or direct media URL.\n"
-        "2. Pick the item (if multiple) and desired quality or audio format.\n"
-        "3. Track live progress in a single message until delivery.\n\n"
+        "<b>Help &amp; Usage</b>  ·  <code>Media Saveo</code>\n\n"
         "<blockquote>"
-        "<b>Boundaries</b>\n"
-        "• Only public or authorized links are supported.\n"
-        "• DRM-protected, paywalled, or private login content is blocked.\n"
-        "• Maximum delivery size: <code>2 GB</code>."
+        "<b>Media Extraction</b>\n"
+        "• <code>&lt;url&gt;</code> — Auto-detect &amp; pick quality\n"
+        "• <code>/dl &lt;url&gt;</code> — Force link extraction\n"
+        "• <code>/audio &lt;url&gt;</code> — Extract MP3 audio\n"
+        "• <code>/status</code> — View active jobs\n"
+        "• <code>/cancel</code> — Cancel active jobs"
+        "</blockquote>\n\n"
+        "<blockquote>"
+        "<b>Limits &amp; Retention</b>\n"
+        "• Max file size: <code>2 GB</code> (standard up to <code>50 MB</code>)\n"
+        "• Public links only — TeraBox auto-deletes after <code>1 hour</code>"
         "</blockquote>"
     )
 
 
-def build_channel_locked_card(channel_url: str | None) -> str:
-    """Return the Force-Join access-locked HTML card."""
-    hint = (
-        "Tap <b>Join Channel</b> below, then press <b>✅ I Joined</b> to unlock."
+def build_limits_message() -> str:
+    """Build the limits & delivery rules card."""
+    return (
+        "<b>Limits &amp; Delivery Rules</b>  ·  <code>Runtime</code>\n\n"
+        "<blockquote>"
+        "<b>Transfer &amp; Queue</b>\n"
+        "• Standard Bot API delivery up to <b>50 MB</b>\n"
+        "• Large MTProto files up to <b>2 GB</b>\n"
+        "• Up to <b>2</b> concurrent active jobs per user\n"
+        "• Multi-item links use paginated selection"
+        "</blockquote>\n\n"
+        "<blockquote>"
+        "<b>Retention</b>\n"
+        "• Zero-retention temp files wiped after delivery\n"
+        "• TeraBox files auto-delete in chat after <b>1 hour</b>"
+        "</blockquote>"
+    )
+
+
+def build_channel_locked_card(channel_url: str | None = None) -> str:
+    """Build the Force-Join locked prompt card."""
+    channel_hint = (
+        f'Join <a href="{escape(channel_url)}">our official channel</a> and tap '
+        "<b>I Joined — Verify</b> to unlock instant downloads."
         if channel_url
-        else "Join our updates channel, then press <b>✅ I Joined</b> to unlock."
+        else "Join our official channel and tap <b>I Joined — Verify</b> to unlock downloads."
     )
     return (
         "🔒 <b>Channel Membership Required</b>\n\n"
-        "<blockquote>"
-        "To keep Media Saveo fast and free, please join our channel before using the bot.\n"
-        f"{hint}"
-        "</blockquote>"
+        f"<blockquote>{channel_hint}</blockquote>\n"
+        "<i>Access stays unlocked as long as you remain subscribed.</i>"
     )
 
 
 def build_single_item_card(item: MediaItem, provider_id: str) -> str:
-    """Render a compact dark-mode friendly preview card for a single media item."""
-    safe_title = escape(item.title)
-    duration_str = format_duration(item.duration_seconds)
-    safe_source = escape(item.uploader or provider_id)
+    """Build a crisp glassmorphic media selection card for a single item."""
+    safe_title = escape(item.title[:160])
+    safe_provider = escape(provider_id)
+    duration = format_duration(item.duration_seconds)
     return (
         f"🎬 <b>{safe_title}</b>\n\n"
         "<blockquote>"
-        f"• <b>Duration:</b> <code>{duration_str}</code>\n"
-        f"• <b>Source:</b> <code>{safe_source}</code>"
-        "</blockquote>\n\n"
-        "Choose a format below:"
+        f"🏷 Source: <code>{safe_provider}</code>\n"
+        f"⏱ Duration: <code>{escape(duration)}</code>"
+        "</blockquote>\n"
+        "Select your preferred format below:"
     )
 
 
 def build_multi_item_page_card(
     discovery: DiscoveryResult,
     *,
-    page: int,
+    page: int = 0,
     page_size: int = 5,
 ) -> str:
-    """Render a paginated list of discovered videos without auto-picking."""
+    """Build a paginated multi-item selection card."""
     total_items = len(discovery.items)
     total_pages = max(1, (total_items + page_size - 1) // page_size)
     safe_page = max(0, min(page, total_pages - 1))
     start = safe_page * page_size
     end = min(start + page_size, total_items)
 
-    lines: list[str] = [
-        f"🎞 <b>Found {total_items} media items</b>",
+    lines = [
+        f"📚 <b>Found {discovery.total_available_count} media items</b>  ·  "
+        f"Page <code>{safe_page + 1}/{total_pages}</code>",
+        f"🏷 Source: <code>{escape(discovery.provider_id)}</code>",
+        "",
+        "<blockquote>",
     ]
-    if discovery.was_truncated:
-        lines.append(
-            f"<i>Showing first {total_items} of {discovery.total_available_count} items.</i>"
-        )
-    lines.append("")
-    lines.append("<blockquote>")
     for idx in range(start, end):
         item = discovery.items[idx]
-        safe_title = escape(item.title[:64])
-        dur = format_duration(item.duration_seconds)
-        lines.append(f"<b>{idx + 1}.</b> {safe_title} (<code>{dur}</code>)")
+        duration = format_duration(item.duration_seconds)
+        lines.append(
+            f"<b>{idx + 1}.</b> {escape(item.title[:70])}  ·  <code>{escape(duration)}</code>"
+        )
     lines.append("</blockquote>")
-    lines.append(f"\nPage <code>{safe_page + 1}/{total_pages}</code> — Tap a number to select:")
+    lines.append("")
+    lines.append("Tap a number below to pick quality:")
     return "\n".join(lines)
 
 
 def build_error_card(user_message: str) -> str:
-    """Render a clean, user-safe HTML error card."""
-    return f"⚠️ <b>Unable to process request</b>\n\n<blockquote>{escape(user_message)}</blockquote>"
+    """Build a clean, user-safe HTML error card."""
+    return f"⚠️ <b>Unable to Process</b>\n\n<blockquote>{escape(user_message)}</blockquote>"
 
 
 def build_status_card(jobs: list[JobStatusSnapshot]) -> str:
-    """Render active job overview for /status."""
+    """Build a clean /status card listing active user jobs."""
     if not jobs:
-        return "📊 <b>Active Jobs</b>\n\n<blockquote>No active jobs right now.</blockquote>"
+        return (
+            "📊 <b>Active Jobs</b>  ·  <code>Idle</code>\n\n"
+            "<blockquote>You have no active downloads right now.\n"
+            "Send any supported link to start.</blockquote>"
+        )
 
-    lines = [f"📊 <b>Active Jobs ({len(jobs)})</b>", "", "<blockquote>"]
-    for job in jobs:
-        safe_title = escape(job.title[:50])
+    lines = [f"📊 <b>Active Jobs</b>  ·  <code>{len(jobs)} running</code>", "", "<blockquote>"]
+    for idx, job in enumerate(jobs, start=1):
+        title = escape((job.title or "Media download")[:60])
+        stage = escape(job.stage)
         pct = f" ({job.progress_pct}%)" if job.progress_pct is not None else ""
-        lines.append(f"• <b>{safe_title}</b> — <code>{escape(job.stage)}{pct}</code>")
+        lines.append(f"<b>{idx}.</b> {title} — <code>{stage}{pct}</code>")
     lines.append("</blockquote>")
     return "\n".join(lines)
+
+
+def build_referral_card(
+    *,
+    referral_code: str,
+    referral_count: int,
+    referral_bonus_quota: int,
+    invite_link: str | None = None,
+    per_ref_bonus: int = 2,
+) -> str:
+    """Build the personal referral & quota boost card."""
+    boost = max(0, referral_bonus_quota) * max(0, per_ref_bonus)
+    link_block = (
+        f"🔗 <b>Your Invite Link</b>\n<code>{escape(invite_link)}</code>"
+        if invite_link
+        else f"🏷 <b>Your Referral Code</b>\n<code>{escape(referral_code)}</code>"
+    )
+    return (
+        "🎁 <b>Invite &amp; Earn</b>  ·  <code>Referral Program</code>\n\n"
+        "<blockquote>"
+        f"• Friends Invited: <b>{referral_count}</b>\n"
+        f"• Rate-Limit Boost: <b>+{boost}</b> req/min"
+        "</blockquote>\n\n"
+        f"<blockquote>{link_block}</blockquote>\n"
+        "<i>Share your link — each new user who joins gives you extra speed quota.</i>"
+    )

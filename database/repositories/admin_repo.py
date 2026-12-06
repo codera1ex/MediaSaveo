@@ -98,3 +98,86 @@ class AdminRepository:
                 )
             )
             await session.commit()
+
+    async def get_queue_summary(self) -> dict[str, int]:
+        """Return counts of jobs grouped by canonical status."""
+        async with self._session_factory() as session:
+            stmt = select(Job.status, func.count(Job.id)).group_by(Job.status)
+            result = await session.execute(stmt)
+            counts = {str(status): int(cnt) for status, cnt in result.all()}
+            return {
+                "PENDING": counts.get("PENDING", 0),
+                "DISCOVERING": counts.get("DISCOVERING", 0),
+                "PROCESSING": counts.get("PROCESSING", 0),
+                "FAILED": counts.get("FAILED", 0),
+                "COMPLETED": counts.get("COMPLETED", 0),
+            }
+
+    async def list_failed_jobs(self, *, limit: int = 10) -> list[Job]:
+        """Return most recent failed jobs."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(Job)
+                .where(Job.status == "FAILED")
+                .order_by(Job.updated_at.desc())
+                .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+    async def clear_failed_jobs(self) -> int:
+        """Delete failed job records safely, returning the number of removed rows."""
+        from sqlalchemy import delete
+
+        async with self._session_factory() as session:
+            res = await session.execute(delete(Job).where(Job.status == "FAILED"))
+            await session.commit()
+            return int(getattr(res, "rowcount", 0) or 0)
+
+    async def clear_stuck_jobs(self, *, older_than_minutes: int = 30) -> int:
+        """Mark stale active jobs older than cutoff as FAILED so queues stay clean."""
+        from datetime import UTC, datetime, timedelta
+
+        from sqlalchemy import update
+
+        cutoff = datetime.now(UTC) - timedelta(minutes=max(1, older_than_minutes))
+        async with self._session_factory() as session:
+            res = await session.execute(
+                update(Job)
+                .where(
+                    Job.status.in_(["PENDING", "DISCOVERING", "PROCESSING"]),
+                    Job.updated_at < cutoff,
+                )
+                .values(
+                    status="FAILED",
+                    error_code="ADMIN_CLEARED",
+                    error_message="Cleared stale active job by admin",
+                )
+            )
+            await session.commit()
+            return int(getattr(res, "rowcount", 0) or 0)
+
+    async def count_user_active_jobs(self, *, user_id: int) -> int:
+        """Count active jobs for a specific user."""
+        async with self._session_factory() as session:
+            count = await session.scalar(
+                select(func.count(Job.id)).where(
+                    Job.user_id == user_id,
+                    Job.status.in_(["PENDING", "DISCOVERING", "PROCESSING"]),
+                )
+            )
+            return int(count or 0)
+
+    async def get_referral_summary(self) -> dict[str, int]:
+        """Return aggregate referral counts across users."""
+        from database.models import ReferralEvent, User
+
+        async with self._session_factory() as session:
+            total_referrals = await session.scalar(select(func.count(ReferralEvent.id)))
+            active_referrers = await session.scalar(
+                select(func.count(User.telegram_user_id)).where(User.referral_count > 0)
+            )
+            return {
+                "total_referrals": int(total_referrals or 0),
+                "active_referrers": int(active_referrers or 0),
+            }
