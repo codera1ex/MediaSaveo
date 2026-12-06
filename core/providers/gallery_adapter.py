@@ -27,6 +27,7 @@ from core.providers.webpage_fallback import (
     is_pinterest_url,
 )
 from core.security.cookies import resolve_operator_cookies_path
+from core.security.egress_proxy import SSRFEgressProxy
 from core.security.ssrf import SSRFError, validate_url
 from core.security.url_normalizer import normalize_url
 
@@ -170,7 +171,11 @@ class GalleryDlAdapter(BaseProviderAdapter):
         t_extract = time.perf_counter()
 
         try:
-            returncode, stdout, stderr = await self._runner(cmd, self._timeout)
+            async with SSRFEgressProxy(
+                allow_non_standard_ports=self._allow_non_standard_ports
+            ) as egress_url:
+                proxied_cmd = [*cmd[:-1], "--proxy", egress_url, cmd[-1]]
+                returncode, stdout, stderr = await self._runner(proxied_cmd, self._timeout)
         except OSError as exc:
             fallback = await self._try_webpage_fallback(target_url)
             if fallback is not None:
@@ -285,7 +290,11 @@ class GalleryDlAdapter(BaseProviderAdapter):
         cmd = self._build_base_cmd(request.source_url, range_end=self._max_images)
         cmd[1:1] = ["-D", str(workspace_dir)]
 
-        returncode, _stdout, stderr = await self._runner(cmd, self._timeout)
+        async with SSRFEgressProxy(
+            allow_non_standard_ports=self._allow_non_standard_ports
+        ) as egress_url:
+            proxied_cmd = [*cmd[:-1], "--proxy", egress_url, cmd[-1]]
+            returncode, _stdout, stderr = await self._runner(proxied_cmd, self._timeout)
         if returncode != 0:
             raise _classify_gallery_error(stderr.decode("utf-8", errors="replace"))
 

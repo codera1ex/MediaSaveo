@@ -35,6 +35,8 @@ from core.providers.webpage_fallback import DEFAULT_BROWSER_USER_AGENT
 from core.security.ssrf import (
     SSRFError,
     ValidatedTarget,
+    create_ssrf_safe_http_client,
+    validate_proxy_url,
     validate_redirect_hop,
     validate_url,
     verify_pinned_ip,
@@ -430,22 +432,38 @@ class TeraboxProvider(BaseProviderAdapter):
             write=15.0,
             pool=10.0,
         )
-        base_kwargs: dict[str, Any] = {
-            "timeout": timeout,
-            "follow_redirects": False,
-            "limits": httpx.Limits(max_connections=20, max_keepalive_connections=10),
-        }
+        limits = httpx.Limits(max_connections=20, max_keepalive_connections=10)
         proxy_url = self._operator_terabox_proxy_url
         if not proxy_url:
-            return httpx.AsyncClient(**base_kwargs)
+            return create_ssrf_safe_http_client(
+                timeout=timeout,
+                limits=limits,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
 
         try:
-            return httpx.AsyncClient(proxy=proxy_url, **base_kwargs)
+            return create_ssrf_safe_http_client(
+                timeout=timeout,
+                limits=limits,
+                proxy_url=proxy_url,
+                trusted_proxy_url=self._operator_terabox_proxy_url,
+                allow_non_standard_ports=self._allow_non_standard_ports,
+            )
         except ImportError as exc:
             try:
+                validate_proxy_url(
+                    proxy_url,
+                    trusted_proxy_url=self._operator_terabox_proxy_url,
+                )
                 httpx_socks = importlib.import_module("httpx_socks")
                 transport = httpx_socks.AsyncProxyTransport.from_url(proxy_url)
-                return httpx.AsyncClient(transport=transport, **base_kwargs)
+                return httpx.AsyncClient(
+                    transport=transport,
+                    timeout=timeout,
+                    follow_redirects=False,
+                    limits=limits,
+                    trust_env=False,
+                )
             except ImportError:
                 raise MediaSaveoError(
                     ErrorCode.PROCESSING_FAILED,
@@ -456,7 +474,7 @@ class TeraboxProvider(BaseProviderAdapter):
                         "to be installed on the server."
                     ),
                 ) from exc
-        except ValueError as exc:
+        except (ValueError, SSRFError) as exc:
             raise MediaSaveoError(
                 ErrorCode.PROCESSING_FAILED,
                 "OPERATOR_TERABOX_PROXY_URL is invalid or uses an unsupported proxy scheme.",

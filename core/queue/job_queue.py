@@ -1,8 +1,12 @@
 """Redis-backed async job queue, concurrency limits, cancellation signals, and progress pub/sub."""
 
+import asyncio
 import contextlib
+import json
+import secrets
 import time
 from collections.abc import Awaitable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
 
@@ -14,6 +18,11 @@ from core.contracts.media import DiscoveryResult
 DISCOVERY_QUEUE_KEY = "queue:discover"
 BROWSER_DISCOVERY_QUEUE_KEY = "queue:browser_discover"
 PROCESSING_QUEUE_KEY = "queue:process"
+PROCESSING_INFLIGHT_KEY = "queue:process:inflight"
+PROCESSING_LEASES_KEY = "queue:process:leases"
+PROCESSING_OWNERS_KEY = "queue:process:owners"
+DELIVERY_DONE_KEY_PREFIX = "delivery:done:"
+DEFAULT_LEASE_SECONDS = 300.0
 PROGRESS_CHANNEL = "progress_events"
 RUNTIME_STARTUP_KEY_PREFIX = "runtime:started_at:"
 WORKER_HEARTBEAT_KEY_PREFIX = "runtime:heartbeat:"
@@ -102,6 +111,90 @@ class ProgressEvent(BaseModel):
     completed: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimedProcessingTask:
+    """Leased processing task with its unique worker claim owner token."""
+
+    task: ProcessingTask
+    owner_id: str
+
+
+_ACQUIRE_USER_SLOT_LUA = """
+local current = redis.call('SCARD', KEYS[1])
+if current >= tonumber(ARGV[1]) then
+    return 0
+end
+redis.call('SADD', KEYS[1], ARGV[2])
+redis.call('EXPIRE', KEYS[1], tonumber(ARGV[3]))
+return 1
+"""
+
+_CLAIM_PROCESSING_LUA = """
+local raw = redis.call('RPOP', KEYS[1])
+if not raw then
+    return nil
+end
+local decoded = cjson.decode(raw)
+local job_id = tostring(decoded['job_id'])
+redis.call('HSET', KEYS[2], job_id, raw)
+redis.call('ZADD', KEYS[3], tonumber(ARGV[1]), job_id)
+redis.call('HSET', KEYS[4], job_id, ARGV[2])
+return {job_id, raw}
+"""
+
+_RENEW_LEASE_LUA = """
+local current_owner = redis.call('HGET', KEYS[2], ARGV[1])
+if not current_owner or current_owner ~= ARGV[2] then
+    return 0
+end
+redis.call('ZADD', KEYS[1], tonumber(ARGV[3]), ARGV[1])
+return 1
+"""
+
+_ACK_PROCESSING_LUA = """
+local current_owner = redis.call('HGET', KEYS[3], ARGV[1])
+if ARGV[2] ~= '' and current_owner and current_owner ~= ARGV[2] then
+    return 0
+end
+local removed = redis.call('HDEL', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[3], ARGV[1])
+return removed
+"""
+
+_REQUEUE_CLAIMED_LUA = """
+local current_owner = redis.call('HGET', KEYS[4], ARGV[1])
+if ARGV[2] ~= '' and current_owner and current_owner ~= ARGV[2] then
+    return 0
+end
+local raw = redis.call('HGET', KEYS[2], ARGV[1])
+redis.call('HDEL', KEYS[2], ARGV[1])
+redis.call('ZREM', KEYS[3], ARGV[1])
+redis.call('HDEL', KEYS[4], ARGV[1])
+if raw then
+    redis.call('LPUSH', KEYS[1], raw)
+    return 1
+end
+return 0
+"""
+
+_RECOVER_EXPIRED_LEASES_LUA = """
+local expired = redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+local recovered = {}
+for _, job_id in ipairs(expired) do
+    local raw = redis.call('HGET', KEYS[2], job_id)
+    redis.call('ZREM', KEYS[3], job_id)
+    redis.call('HDEL', KEYS[2], job_id)
+    redis.call('HDEL', KEYS[4], job_id)
+    if raw then
+        redis.call('LPUSH', KEYS[1], raw)
+        table.insert(recovered, job_id)
+    end
+end
+return recovered
+"""
+
+
 class RedisJobQueue:
     """Manages durable job queues, per-user concurrency, cancellation, and progress pub/sub."""
 
@@ -125,6 +218,20 @@ class RedisJobQueue:
     ) -> bool:
         """Atomically reserve an active job slot for user_id if below max_concurrent."""
         key = self._active_user_set(user_id)
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _ACQUIRE_USER_SLOT_LUA,
+                        1,
+                        key,
+                        str(max_concurrent),
+                        job_id,
+                        "7200",
+                    ),
+                )
+                return bool(int(res))
         current = int(await cast(Awaitable[int], self._redis.scard(key)))
         if current >= max_concurrent:
             return False
@@ -184,15 +291,233 @@ class RedisJobQueue:
         await cast(Awaitable[int], self._redis.lpush(PROCESSING_QUEUE_KEY, task.model_dump_json()))
 
     async def dequeue_processing(self, timeout_seconds: int = 5) -> ProcessingTask | None:
-        """Pop a processing task from Redis with blocking timeout."""
-        res = await cast(
-            Awaitable[tuple[str, str] | None],
-            self._redis.brpop([PROCESSING_QUEUE_KEY], timeout=timeout_seconds),
+        """Claim a processing task (backward-compatible wrapper)."""
+        claimed = await self.claim_processing(timeout_seconds=timeout_seconds)
+        return claimed.task if claimed is not None else None
+
+    async def claim_processing(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        owner_id: str | None = None,
+        now_ts: float | None = None,
+    ) -> ClaimedProcessingTask | None:
+        """Atomically claim a processing task with a worker lease (at-least-once)."""
+        worker_owner = owner_id or secrets.token_hex(12)
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+
+        while True:
+            ts = now_ts if now_ts is not None else time.time()
+            expires_at = ts + max(1.0, float(lease_seconds))
+            claimed_pair: tuple[str, str] | None = None
+
+            if hasattr(self._redis, "eval"):
+                with contextlib.suppress(NotImplementedError):
+                    raw_res = await cast(
+                        Awaitable[list[str] | None],
+                        self._redis.eval(
+                            _CLAIM_PROCESSING_LUA,
+                            4,
+                            PROCESSING_QUEUE_KEY,
+                            PROCESSING_INFLIGHT_KEY,
+                            PROCESSING_LEASES_KEY,
+                            PROCESSING_OWNERS_KEY,
+                            f"{expires_at:.6f}",
+                            worker_owner,
+                        ),
+                    )
+                    if raw_res and len(raw_res) == 2:
+                        claimed_pair = (str(raw_res[0]), str(raw_res[1]))
+                    if claimed_pair is not None:
+                        task = ProcessingTask.model_validate_json(claimed_pair[1])
+                        return ClaimedProcessingTask(task=task, owner_id=worker_owner)
+
+            if claimed_pair is None and not hasattr(self._redis, "eval"):
+                raw: str | None = None
+                if hasattr(self._redis, "rpop"):
+                    raw = await cast(Awaitable[str | None], self._redis.rpop(PROCESSING_QUEUE_KEY))
+                elif hasattr(self._redis, "brpop"):
+                    bres = await cast(
+                        Awaitable[tuple[str, str] | None],
+                        self._redis.brpop(
+                            [PROCESSING_QUEUE_KEY],
+                            timeout=max(1, int(timeout_seconds)),
+                        ),
+                    )
+                    raw = bres[1] if bres else None
+                if raw:
+                    parsed = json.loads(raw)
+                    jid = str(parsed["job_id"])
+                    if hasattr(self._redis, "hset") and hasattr(self._redis, "zadd"):
+                        await cast(
+                            Awaitable[int],
+                            self._redis.hset(PROCESSING_INFLIGHT_KEY, jid, raw),
+                        )
+                        await cast(
+                            Awaitable[int],
+                            self._redis.zadd(PROCESSING_LEASES_KEY, {jid: expires_at}),
+                        )
+                        await cast(
+                            Awaitable[int],
+                            self._redis.hset(PROCESSING_OWNERS_KEY, jid, worker_owner),
+                        )
+                    task = ProcessingTask.model_validate_json(raw)
+                    return ClaimedProcessingTask(task=task, owner_id=worker_owner)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.2, remaining))
+
+    async def renew_processing_lease(
+        self,
+        job_id: str,
+        *,
+        owner_id: str,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        now_ts: float | None = None,
+    ) -> bool:
+        """Extend the lease for an in-flight job if still owned by owner_id."""
+        ts = now_ts if now_ts is not None else time.time()
+        expires_at = ts + max(1.0, float(lease_seconds))
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _RENEW_LEASE_LUA,
+                        2,
+                        PROCESSING_LEASES_KEY,
+                        PROCESSING_OWNERS_KEY,
+                        job_id,
+                        owner_id,
+                        f"{expires_at:.6f}",
+                    ),
+                )
+                return bool(int(res))
+        cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
+        if cur != owner_id:
+            return False
+        await cast(Awaitable[int], self._redis.zadd(PROCESSING_LEASES_KEY, {job_id: expires_at}))
+        return True
+
+    async def ack_processing(self, job_id: str, *, owner_id: str | None = None) -> bool:
+        """Idempotently acknowledge terminal completion of a claimed job."""
+        owner_arg = owner_id or ""
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _ACK_PROCESSING_LUA,
+                        3,
+                        PROCESSING_INFLIGHT_KEY,
+                        PROCESSING_LEASES_KEY,
+                        PROCESSING_OWNERS_KEY,
+                        job_id,
+                        owner_arg,
+                    ),
+                )
+                return bool(int(res))
+        if owner_arg:
+            cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
+            if cur is not None and cur != owner_arg:
+                return False
+        removed = int(await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, job_id)))
+        await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, job_id))
+        await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, job_id))
+        return removed > 0
+
+    async def requeue_claimed_processing(
+        self,
+        job_id: str,
+        *,
+        owner_id: str | None = None,
+    ) -> bool:
+        """Safely return a claimed job back to the pending queue (e.g., on graceful shutdown)."""
+        owner_arg = owner_id or ""
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _REQUEUE_CLAIMED_LUA,
+                        4,
+                        PROCESSING_QUEUE_KEY,
+                        PROCESSING_INFLIGHT_KEY,
+                        PROCESSING_LEASES_KEY,
+                        PROCESSING_OWNERS_KEY,
+                        job_id,
+                        owner_arg,
+                    ),
+                )
+                return bool(int(res))
+        if owner_arg:
+            cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
+            if cur is not None and cur != owner_arg:
+                return False
+        raw = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_INFLIGHT_KEY, job_id))
+        await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, job_id))
+        await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, job_id))
+        await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, job_id))
+        if raw:
+            await cast(Awaitable[int], self._redis.lpush(PROCESSING_QUEUE_KEY, raw))
+            return True
+        return False
+
+    async def recover_expired_processing_leases(
+        self,
+        *,
+        now_ts: float | None = None,
+        limit: int = 50,
+    ) -> list[str]:
+        """Atomically requeue in-flight jobs whose worker leases have expired."""
+        ts = now_ts if now_ts is not None else time.time()
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                recovered = await cast(
+                    Awaitable[list[str]],
+                    self._redis.eval(
+                        _RECOVER_EXPIRED_LEASES_LUA,
+                        4,
+                        PROCESSING_QUEUE_KEY,
+                        PROCESSING_INFLIGHT_KEY,
+                        PROCESSING_LEASES_KEY,
+                        PROCESSING_OWNERS_KEY,
+                        f"{ts:.6f}",
+                        str(max(1, limit)),
+                    ),
+                )
+                return [str(j) for j in (recovered or [])]
+        expired = await cast(
+            Awaitable[list[str]],
+            self._redis.zrangebyscore(PROCESSING_LEASES_KEY, "-inf", ts, start=0, num=limit),
         )
-        if not res:
-            return None
-        _, raw = res
-        return ProcessingTask.model_validate_json(raw)
+        recovered_ids: list[str] = []
+        for jid in expired:
+            jid_str = str(jid)
+            raw = await cast(
+                Awaitable[str | None], self._redis.hget(PROCESSING_INFLIGHT_KEY, jid_str)
+            )
+            await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, jid_str))
+            await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, jid_str))
+            await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, jid_str))
+            if raw:
+                await cast(Awaitable[int], self._redis.lpush(PROCESSING_QUEUE_KEY, raw))
+                recovered_ids.append(jid_str)
+        return recovered_ids
+
+    async def mark_delivery_completed(self, job_id: str, *, ttl_seconds: int = 86_400) -> None:
+        """Record idempotent delivery marker so crash-before-ACK skips duplicate send."""
+        if hasattr(self._redis, "set"):
+            await self._redis.set(f"{DELIVERY_DONE_KEY_PREFIX}{job_id}", "1", ex=ttl_seconds)
+
+    async def is_delivery_completed(self, job_id: str) -> bool:
+        """Return True if media for job_id was already delivered to Telegram."""
+        if not hasattr(self._redis, "get"):
+            return False
+        return bool(await self._redis.get(f"{DELIVERY_DONE_KEY_PREFIX}{job_id}"))
 
     async def request_cancel(self, job_id: str, *, reason: str = "user") -> None:
         """Set cooperative cancellation flag for job_id ('1' or 'superseded')."""

@@ -271,6 +271,8 @@ class DirectMediaAdapter(BaseProviderAdapter):
         try:
             client = self._http_client or get_shared_http_client()
             await _stream_to_file(client)
+        except SSRFError as exc:
+            raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
         except httpx.HTTPError as exc:
             raise MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc)) from exc
 

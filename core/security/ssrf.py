@@ -3,9 +3,13 @@
 import asyncio
 import ipaddress
 import socket
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urljoin, urlsplit
+
+import httpcore
+import httpx
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 DNSResolver = Callable[[str, int], Awaitable[list[str]]]
@@ -197,6 +201,85 @@ async def validate_url(
     )
 
 
+def validate_url_sync(
+    url: str,
+    *,
+    allow_non_standard_ports: bool = False,
+) -> ValidatedTarget:
+    """Synchronous SSRF validation for sync extractor hooks (e.g. yt-dlp urlopen)."""
+    candidate = url.strip()
+    if not candidate:
+        raise SSRFError("INVALID_URL", "URL cannot be empty.")
+
+    try:
+        parts = urlsplit(candidate)
+    except ValueError as exc:
+        raise SSRFError("INVALID_URL", "Malformed URL syntax.") from exc
+
+    scheme = parts.scheme.lower()
+    if scheme not in _ALLOWED_SCHEMES:
+        raise SSRFError("INVALID_SCHEME", f"Unsupported URL scheme: {scheme or 'none'}.")
+
+    hostname = (parts.hostname or "").strip().rstrip(".").lower()
+    if not hostname:
+        raise SSRFError("INVALID_HOST", "URL is missing a valid hostname.")
+
+    if hostname in _BLOCKED_HOSTNAMES or any(hostname.endswith(sfx) for sfx in _BLOCKED_SUFFIXES):
+        raise SSRFError("INVALID_HOST", f"Blocked internal hostname: {hostname}.")
+
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise SSRFError("BLOCKED_PORT", "Invalid port in URL.") from exc
+
+    resolved_port = port if port is not None else (443 if scheme == "https" else 80)
+    if not allow_non_standard_ports and resolved_port not in _STANDARD_PORTS:
+        raise SSRFError("BLOCKED_PORT", f"Non-standard port {resolved_port} is blocked.")
+
+    ips: tuple[str, ...]
+    try:
+        ip_literal = validate_ip_address(hostname)
+        ips = (str(ip_literal),)
+    except SSRFError as literal_exc:
+        try:
+            ipaddress.ip_address(hostname.strip("[]"))
+        except ValueError:
+            pass
+        else:
+            raise literal_exc
+
+        try:
+            infos = socket.getaddrinfo(
+                hostname,
+                resolved_port,
+                family=socket.AF_UNSPEC,
+                type=socket.SOCK_STREAM,
+            )
+        except OSError as exc:
+            raise SSRFError("DNS_RESOLUTION_FAILED", f"Could not resolve host: {hostname}") from exc
+
+        raw_ips: list[str] = []
+        for info in infos:
+            sockaddr = info[4]
+            if sockaddr:
+                ip_str = str(sockaddr[0])
+                if ip_str not in raw_ips:
+                    raw_ips.append(ip_str)
+        validated_ips = [str(validate_ip_address(raw_ip)) for raw_ip in raw_ips]
+        if not validated_ips:
+            raise SSRFError("DNS_RESOLUTION_FAILED", "No valid public IPs resolved.") from None
+        ips = tuple(dict.fromkeys(validated_ips))
+
+    return ValidatedTarget(
+        url=candidate,
+        scheme=scheme,
+        hostname=hostname,
+        port=resolved_port,
+        resolved_ips=ips,
+        pinned_ip=ips[0],
+    )
+
+
 async def validate_redirect_hop(
     location: str,
     current_url: str,
@@ -240,3 +323,179 @@ async def verify_pinned_ip(
             f"Pinned IP {target.pinned_ip} is no longer in resolved set for {target.hostname}.",
         )
     return target.pinned_ip
+
+
+def parse_trusted_proxy_endpoint(proxy_url: str | None) -> tuple[str, int] | None:
+    """Parse an explicitly configured operator proxy URL into (normalized_host, port)."""
+    if not proxy_url:
+        return None
+    parts = urlsplit(proxy_url.strip())
+    host = (parts.hostname or "").strip().strip("[]").rstrip(".").lower()
+    if not host:
+        return None
+    default_ports = {
+        "socks5": 1080,
+        "socks5h": 1080,
+        "socks4": 1080,
+        "http": 8080,
+        "https": 443,
+    }
+    try:
+        port = parts.port or default_ports.get(parts.scheme.lower())
+    except ValueError:
+        return None
+    if port is None:
+        return None
+    return (host, int(port))
+
+
+def validate_proxy_url(
+    proxy_url: str,
+    *,
+    trusted_proxy_url: str | None = None,
+) -> tuple[str, int] | None:
+    """Validate a proxy URL, allowing localhost/private endpoints ONLY for trusted_proxy_url."""
+    cleaned = proxy_url.strip()
+    if not cleaned:
+        raise SSRFError("UNSAFE_PROXY", "Proxy URL cannot be empty.")
+
+    parts = urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    if scheme not in {"http", "https", "socks5", "socks5h", "socks4"}:
+        raise SSRFError("UNSAFE_PROXY", f"Unsupported proxy scheme: {scheme or 'none'}.")
+
+    if trusted_proxy_url and cleaned == trusted_proxy_url.strip():
+        endpoint = parse_trusted_proxy_endpoint(cleaned)
+        if endpoint is None:
+            raise SSRFError("UNSAFE_PROXY", "Trusted operator proxy URL is malformed.")
+        return endpoint
+
+    host = (parts.hostname or "").strip().strip("[]").rstrip(".").lower()
+    if not host:
+        raise SSRFError("UNSAFE_PROXY", "Proxy URL is missing a valid host.")
+    if host in _BLOCKED_HOSTNAMES or any(host.endswith(sfx) for sfx in _BLOCKED_SUFFIXES):
+        raise SSRFError("UNSAFE_PROXY", f"Blocked internal proxy host: {host}.")
+    validate_ip_address(host)
+    return None
+
+
+class SSRFValidatingNetworkBackend(httpcore.AsyncNetworkBackend):
+    """httpcore network backend that resolves, validates, and pins target IPs at connect time."""
+
+    def __init__(
+        self,
+        inner: httpcore.AsyncNetworkBackend | None = None,
+        *,
+        allow_non_standard_ports: bool = False,
+        resolver: DNSResolver | None = None,
+        trusted_proxy_endpoint: tuple[str, int] | None = None,
+    ) -> None:
+        self._inner = inner or httpcore.AsyncAutoBackend()  # type: ignore[attr-defined]
+        self._allow_non_standard_ports = allow_non_standard_ports
+        self._resolver = resolver
+        self._trusted_proxy_endpoint = trusted_proxy_endpoint
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = host.strip().strip("[]").rstrip(".").lower()
+        target_port = int(port)
+
+        if (
+            self._trusted_proxy_endpoint is not None
+            and (norm_host, target_port) == self._trusted_proxy_endpoint
+        ):
+            return await self._inner.connect_tcp(
+                host,
+                target_port,
+                timeout=timeout,
+                local_address=local_address,
+                socket_options=socket_options,
+            )
+
+        if not norm_host:
+            raise SSRFError("INVALID_HOST", "Target host cannot be empty.")
+        if norm_host in _BLOCKED_HOSTNAMES or any(
+            norm_host.endswith(sfx) for sfx in _BLOCKED_SUFFIXES
+        ):
+            raise SSRFError("INVALID_HOST", f"Blocked internal hostname: {norm_host}.")
+        if not self._allow_non_standard_ports and target_port not in _STANDARD_PORTS:
+            raise SSRFError("BLOCKED_PORT", f"Non-standard port {target_port} is blocked.")
+
+        try:
+            ipaddress.ip_address(norm_host)
+            pinned_ip = str(validate_ip_address(norm_host))
+        except ValueError:
+            active_resolver = self._resolver or default_dns_resolver
+            raw_ips = await active_resolver(norm_host, target_port)
+            validated_ips = [str(validate_ip_address(raw_ip)) for raw_ip in raw_ips]
+            if not validated_ips:
+                raise SSRFError("DNS_RESOLUTION_FAILED", "No valid public IPs resolved.") from None
+            pinned_ip = validated_ips[0]
+
+        return await self._inner.connect_tcp(
+            pinned_ip,
+            target_port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        _ = (path, timeout, socket_options)
+        raise SSRFError("INVALID_SCHEME", "Unix domain sockets are blocked by SSRF policy.")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+def create_ssrf_safe_http_client(
+    *,
+    timeout: httpx.Timeout | None = None,
+    limits: httpx.Limits | None = None,
+    proxy_url: str | None = None,
+    trusted_proxy_url: str | None = None,
+    allow_non_standard_ports: bool = False,
+    resolver: DNSResolver | None = None,
+) -> httpx.AsyncClient:
+    """Create an httpx.AsyncClient with connection-time DNS pinning and SSRF enforcement."""
+    trusted_endpoint: tuple[str, int] | None = None
+    if proxy_url:
+        trusted_endpoint = validate_proxy_url(proxy_url, trusted_proxy_url=trusted_proxy_url)
+
+    client = httpx.AsyncClient(
+        proxy=proxy_url,
+        limits=limits or httpx.Limits(),
+        timeout=timeout,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+    transports: list[Any] = []
+    if getattr(client, "_transport", None) is not None:
+        transports.append(client._transport)
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        transports.extend(mounts.values())
+
+    for tr in transports:
+        pool = getattr(tr, "_pool", None)
+        if pool is not None and hasattr(pool, "_network_backend"):
+            pool._network_backend = SSRFValidatingNetworkBackend(
+                inner=getattr(pool, "_network_backend", None),
+                allow_non_standard_ports=allow_non_standard_ports,
+                resolver=resolver,
+                trusted_proxy_endpoint=trusted_endpoint,
+            )
+
+    return client

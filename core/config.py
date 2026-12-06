@@ -4,7 +4,14 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BeforeValidator, Field, SecretStr, field_validator
+from pydantic import (
+    AliasChoices,
+    BeforeValidator,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
@@ -190,6 +197,20 @@ class Settings(BaseSettings):
                 return None
             return str(Path(cleaned).expanduser()) if cleaned.startswith("~") else cleaned
         return value
+
+    @model_validator(mode="after")
+    def _validate_webhook_secret(self) -> "Settings":
+        if self.bot_mode == "webhook":
+            secret = (
+                self.webhook_secret.get_secret_value().strip()
+                if self.webhook_secret is not None
+                else ""
+            )
+            if not secret:
+                raise ValueError(
+                    "WEBHOOK_SECRET must be set to a non-empty secret when BOT_MODE=webhook."
+                )
+        return self
 
 
 @lru_cache(maxsize=1)

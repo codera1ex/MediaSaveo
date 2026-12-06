@@ -60,7 +60,9 @@ from core.providers.ytdlp_adapter import (
     log_ytdlp_js_startup_status,
 )
 from core.queue.job_queue import (
+    DEFAULT_LEASE_SECONDS,
     DEFAULT_STALE_MAX_AGE_SECONDS,
+    ClaimedProcessingTask,
     ProcessingTask,
     ProgressEvent,
     RedisJobQueue,
@@ -239,6 +241,14 @@ async def process_media_task(
 
         if await queue.is_cancelled(task.job_id):
             raise JobCancelledError()
+
+        is_deliv_fn = getattr(queue, "is_delivery_completed", None)
+        if callable(is_deliv_fn):
+            is_deliv_res = is_deliv_fn(task.job_id)
+            if inspect.isawaitable(is_deliv_res) and await is_deliv_res:
+                logger.info("processing_worker_idempotent_delivery_skip", job_id=task.job_id)
+                await _emit("Completed", completed=True)
+                return
 
         logger.info(
             "processing_task_received",
@@ -794,6 +804,11 @@ async def process_media_task(
             if post_reply_markup is not None:
                 deliver_kwargs["reply_markup"] = post_reply_markup
             delivery_res = await delivery_router.deliver_file(**deliver_kwargs)
+            mark_deliv_fn = getattr(queue, "mark_delivery_completed", None)
+            if callable(mark_deliv_fn):
+                mark_res = mark_deliv_fn(task.job_id)
+                if inspect.isawaitable(mark_res):
+                    await mark_res
             upload_ms = (time.perf_counter() - t_upload) * 1000.0
             delivered_msg_ids.extend(delivery_res.delivered_message_ids)
 
@@ -1081,27 +1096,61 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     autodelete_tasks: set[asyncio.Task[None]] = set()
     worker_started_at = await queue.record_runtime_startup("processing")
 
-    async def _run_bounded(queued_task: ProcessingTask) -> None:
+    async def _run_bounded(claimed: ClaimedProcessingTask) -> None:
+        async def _lease_heartbeat() -> None:
+            interval = max(15.0, DEFAULT_LEASE_SECONDS / 3.0)
+            while True:
+                await asyncio.sleep(interval)
+                renewed = await queue.renew_processing_lease(
+                    claimed.task.job_id,
+                    owner_id=claimed.owner_id,
+                    lease_seconds=DEFAULT_LEASE_SECONDS,
+                )
+                if not renewed:
+                    return
+
+        requeue_on_cancel = False
         async with semaphore:
-            await process_media_task(
-                queued_task,
-                job_repo=job_repo,
-                queue=queue,
-                registry=registry,
-                processor=processor,
-                delivery_router=delivery_router,
-                temp_root=effective_temp_root,
-                max_file_size_bytes=settings.max_file_size_bytes,
-                cache_repo=cache_repo,
-                bot=bot,
-                autodelete_tasks=autodelete_tasks,
-                worker_started_at=worker_started_at,
-                stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
-                singleflight_lock_ttl_seconds=settings.singleflight_lock_ttl_seconds,
-                singleflight_wait_seconds=settings.singleflight_wait_seconds,
-                download_log_channel_id=settings.download_log_channel_id,
-                user_repo=user_repo,
-            )
+            hb_task = asyncio.create_task(_lease_heartbeat())
+            try:
+                await process_media_task(
+                    claimed.task,
+                    job_repo=job_repo,
+                    queue=queue,
+                    registry=registry,
+                    processor=processor,
+                    delivery_router=delivery_router,
+                    temp_root=effective_temp_root,
+                    max_file_size_bytes=settings.max_file_size_bytes,
+                    cache_repo=cache_repo,
+                    bot=bot,
+                    autodelete_tasks=autodelete_tasks,
+                    worker_started_at=worker_started_at,
+                    stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
+                    singleflight_lock_ttl_seconds=settings.singleflight_lock_ttl_seconds,
+                    singleflight_wait_seconds=settings.singleflight_wait_seconds,
+                    download_log_channel_id=settings.download_log_channel_id,
+                    user_repo=user_repo,
+                )
+            except asyncio.CancelledError:
+                requeue_on_cancel = True
+                raise
+            finally:
+                hb_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await hb_task
+                if requeue_on_cancel and not await queue.is_delivery_completed(claimed.task.job_id):
+                    with contextlib.suppress(Exception):
+                        await queue.requeue_claimed_processing(
+                            claimed.task.job_id,
+                            owner_id=claimed.owner_id,
+                        )
+                else:
+                    with contextlib.suppress(Exception):
+                        await queue.ack_processing(
+                            claimed.task.job_id,
+                            owner_id=claimed.owner_id,
+                        )
 
     def _log_task_done(done_task: asyncio.Task[None]) -> None:
         in_flight.discard(done_task)
@@ -1115,17 +1164,34 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     install_shutdown_signals(stop_event)
 
     logger.info("processing_worker_started", max_concurrent_jobs=max_concurrent_jobs)
+    last_recovery_at = 0.0
     try:
         while not stop_event.is_set():
             try:
                 await queue.record_worker_heartbeat("processing")
-                task = await queue.dequeue_processing(timeout_seconds=5)
-                if task is not None and not stop_event.is_set():
-                    bg = asyncio.create_task(_run_bounded(task))
+                now_mono = time.monotonic()
+                if (now_mono - last_recovery_at) >= 15.0:
+                    recovered = await queue.recover_expired_processing_leases()
+                    last_recovery_at = now_mono
+                    if recovered:
+                        logger.warning(
+                            "processing_worker_recovered_expired_leases",
+                            count=len(recovered),
+                            job_ids=recovered[:10],
+                        )
+                claimed = await queue.claim_processing(
+                    timeout_seconds=5,
+                    lease_seconds=DEFAULT_LEASE_SECONDS,
+                )
+                if claimed is not None and not stop_event.is_set():
+                    bg = asyncio.create_task(_run_bounded(claimed))
                     in_flight.add(bg)
                     bg.add_done_callback(_log_task_done)
-                elif task is not None:
-                    await queue.enqueue_processing(task)
+                elif claimed is not None:
+                    await queue.requeue_claimed_processing(
+                        claimed.task.job_id,
+                        owner_id=claimed.owner_id,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

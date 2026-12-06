@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import contextvars
 import importlib.util
 import re
 import shutil
@@ -39,8 +40,15 @@ from core.providers.webpage_fallback import (
     is_youtube_url,
 )
 from core.security.cookies import inspect_operator_cookies
+from core.security.egress_proxy import SSRFEgressProxy
 from core.security.redactor import redact_sensitive_text
-from core.security.ssrf import SSRFError, validate_redirect_hop, validate_url, verify_pinned_ip
+from core.security.ssrf import (
+    SSRFError,
+    validate_redirect_hop,
+    validate_url,
+    validate_url_sync,
+    verify_pinned_ip,
+)
 from core.security.url_normalizer import normalize_url
 
 _DEFAULT_EXPAND_SHORT_URL_SAFELY = expand_short_url_safely
@@ -614,6 +622,8 @@ def _classify_ytdlp_error(
                 "Please try again later."
             ),
         )
+    if "ssrf blocked" in msg:
+        return MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc))
     if any(marker in msg for marker in _DRM_MARKERS):
         return MediaSaveoError(ErrorCode.ACCESS_RESTRICTED, str(exc))
     if any(marker in msg for marker in _GEO_MARKERS):
@@ -674,6 +684,37 @@ def _classify_ytdlp_error(
             )
         return MediaSaveoError(ErrorCode.FORMAT_UNAVAILABLE, str(exc))
     return MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
+
+
+_YTDLP_EGRESS_PROXY_URL: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "ytdlp_egress_proxy_url",
+    default=None,
+)
+
+
+class _SSRFGuardedYoutubeDL(yt_dlp.YoutubeDL):  # type: ignore[misc]
+    """YoutubeDL subclass that validates every request URL against SSRF before opening it."""
+
+    def __init__(
+        self,
+        params: dict[str, Any] | None = None,
+        *,
+        allow_non_standard_ports: bool = False,
+    ) -> None:
+        self._allow_non_standard_ports = allow_non_standard_ports
+        super().__init__(params=params)
+
+    def urlopen(self, req: Any) -> Any:
+        raw_url = getattr(req, "url", None) or (req if isinstance(req, str) else None)
+        if isinstance(raw_url, str) and raw_url.strip():
+            try:
+                validate_url_sync(
+                    raw_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+            except SSRFError as exc:
+                raise yt_dlp.utils.DownloadError(f"SSRF blocked: {exc}") from exc
+        return super().urlopen(req)
 
 
 class YtDlpAdapter(BaseProviderAdapter):
@@ -814,7 +855,14 @@ class YtDlpAdapter(BaseProviderAdapter):
         )
 
     def _extract_info_sync(self, url: str, opts: dict[str, Any]) -> dict[str, Any]:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        run_opts = dict(opts)
+        egress_url = _YTDLP_EGRESS_PROXY_URL.get()
+        if egress_url and "proxy" not in run_opts:
+            run_opts["proxy"] = egress_url
+        with _SSRFGuardedYoutubeDL(
+            run_opts,
+            allow_non_standard_ports=self._allow_non_standard_ports,
+        ) as ydl:
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 return {}
@@ -825,7 +873,14 @@ class YtDlpAdapter(BaseProviderAdapter):
         url: str,
         opts: dict[str, Any],
     ) -> Path:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+        run_opts = dict(opts)
+        egress_url = _YTDLP_EGRESS_PROXY_URL.get()
+        if egress_url and "proxy" not in run_opts:
+            run_opts["proxy"] = egress_url
+        with _SSRFGuardedYoutubeDL(
+            run_opts,
+            allow_non_standard_ports=self._allow_non_standard_ports,
+        ) as ydl:
             info = ydl.extract_info(url, download=True)
             if not isinstance(info, dict):
                 raise MediaSaveoError(
@@ -907,10 +962,23 @@ class YtDlpAdapter(BaseProviderAdapter):
         diagnostics = YtdlpDiagnosticSignals()
         t_extract = time.perf_counter()
         try:
-            info = await asyncio.wait_for(
-                asyncio.to_thread(self._extract_info_sync, target_url, opts),
-                timeout=self._discover_timeout,
-            )
+            if "proxy" not in opts:
+                async with SSRFEgressProxy(
+                    allow_non_standard_ports=self._allow_non_standard_ports
+                ) as egress_url:
+                    tok = _YTDLP_EGRESS_PROXY_URL.set(egress_url)
+                    try:
+                        info = await asyncio.wait_for(
+                            asyncio.to_thread(self._extract_info_sync, target_url, opts),
+                            timeout=self._discover_timeout,
+                        )
+                    finally:
+                        _YTDLP_EGRESS_PROXY_URL.reset(tok)
+            else:
+                info = await asyncio.wait_for(
+                    asyncio.to_thread(self._extract_info_sync, target_url, opts),
+                    timeout=self._discover_timeout,
+                )
             raw_formats = (
                 info.get("formats")
                 if isinstance(info, dict) and isinstance(info.get("formats"), list)
@@ -1409,10 +1477,23 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
             self._last_download_metadata = {}
-            candidate = await asyncio.wait_for(
-                asyncio.to_thread(self._download_sync, download_url, attempt_opts),
-                timeout=self._download_timeout,
-            )
+            if "proxy" not in attempt_opts:
+                async with SSRFEgressProxy(
+                    allow_non_standard_ports=self._allow_non_standard_ports
+                ) as egress_url:
+                    tok = _YTDLP_EGRESS_PROXY_URL.set(egress_url)
+                    try:
+                        candidate = await asyncio.wait_for(
+                            asyncio.to_thread(self._download_sync, download_url, attempt_opts),
+                            timeout=self._download_timeout,
+                        )
+                    finally:
+                        _YTDLP_EGRESS_PROXY_URL.reset(tok)
+            else:
+                candidate = await asyncio.wait_for(
+                    asyncio.to_thread(self._download_sync, download_url, attempt_opts),
+                    timeout=self._download_timeout,
+                )
             resolved = _resolve_nonempty_download(candidate, workspace_dir)
             if metadata_out is not None and self._last_download_metadata:
                 metadata_out.update(self._last_download_metadata)

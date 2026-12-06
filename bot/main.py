@@ -2,12 +2,14 @@
 
 import asyncio
 import contextlib
+import hmac
 from html import escape
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
+from aiohttp.typedefs import Handler
 from redis.asyncio import Redis
 
 from bot.dispatcher import create_dispatcher
@@ -115,13 +117,34 @@ def build_webhook_app(
     settings: Settings,
 ) -> web.Application:
     """Create an aiohttp web application exposing /healthz and the Telegram webhook route."""
-    app = web.Application()
+    secret = (
+        settings.webhook_secret.get_secret_value().strip()
+        if settings.webhook_secret is not None
+        else ""
+    )
+    if not secret:
+        raise ValueError("WEBHOOK_SECRET must be set to a non-empty secret when BOT_MODE=webhook.")
+
+    @web.middleware
+    async def _webhook_secret_middleware(
+        request: web.Request,
+        handler: Handler,
+    ) -> web.StreamResponse:
+        if request.path == settings.webhook_path:
+            provided = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+            if not provided or not hmac.compare_digest(
+                provided.encode("utf-8"),
+                secret.encode("utf-8"),
+            ):
+                return web.Response(status=401, text="Unauthorized")
+        return await handler(request)
+
+    app = web.Application(middlewares=[_webhook_secret_middleware])
 
     async def _healthz(_request: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "mode": "webhook"})
 
     app.router.add_get("/healthz", _healthz)
-    secret = settings.webhook_secret.get_secret_value() if settings.webhook_secret else None
     webhook_requests_handler = SimpleRequestHandler(
         dispatcher=dp,
         bot=bot,
@@ -142,9 +165,15 @@ async def _run_webhook(
     """Serve Telegram webhook updates via aiohttp until stop_event is signaled."""
     if not settings.webhook_url:
         raise ValueError("WEBHOOK_URL must be set when BOT_MODE=webhook.")
+    secret = (
+        settings.webhook_secret.get_secret_value().strip()
+        if settings.webhook_secret is not None
+        else ""
+    )
+    if not secret:
+        raise ValueError("WEBHOOK_SECRET must be set to a non-empty secret when BOT_MODE=webhook.")
 
     app = build_webhook_app(bot=bot, dp=dp, settings=settings)
-    secret = settings.webhook_secret.get_secret_value() if settings.webhook_secret else None
     await bot.set_webhook(
         url=settings.webhook_url,
         secret_token=secret,

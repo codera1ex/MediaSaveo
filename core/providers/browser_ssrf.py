@@ -2,7 +2,7 @@
 
 from typing import Protocol
 
-from core.security.ssrf import SSRFError, validate_url
+from core.security.ssrf import SSRFError, validate_url, verify_pinned_ip
 
 _BLOCKED_RESOURCE_TYPES = frozenset({"image", "font", "stylesheet", "texttrack", "eventsource"})
 
@@ -46,10 +46,12 @@ async def handle_ssrf_route(
         return
 
     try:
-        await validate_url(
+        target = await validate_url(
             url,
             allow_non_standard_ports=allow_non_standard_ports,
         )
+        if target is not None:
+            await verify_pinned_ip(target)
     except SSRFError:
         await route.abort("accessdenied")
         return

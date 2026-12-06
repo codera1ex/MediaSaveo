@@ -22,6 +22,7 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.security.ssrf import (
     SSRFError,
     ValidatedTarget,
+    create_ssrf_safe_http_client,
     validate_redirect_hop,
     validate_url,
     verify_pinned_ip,
@@ -58,10 +59,10 @@ def get_redirect_cache_redis() -> Any | None:
 
 
 def get_shared_http_client() -> httpx.AsyncClient:
-    """Return a shared pooled AsyncClient with tight connect/read timeouts."""
+    """Return a shared pooled AsyncClient with connection-level SSRF pinning."""
     global _SHARED_HTTP_CLIENT
     if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
-        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+        _SHARED_HTTP_CLIENT = create_ssrf_safe_http_client(
             timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0),
             limits=httpx.Limits(max_connections=100, max_keepalive_connections=30),
         )
