@@ -352,26 +352,12 @@ def test_error_card_includes_halocaine_and_start_keyboard_has_add_to_group() -> 
 
 
 @pytest.mark.asyncio
-async def test_inline_query_deep_link_consumed_by_start(
+async def test_inline_url_token_consumed_by_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from bot.handlers.inline import handle_inline_query
+    from bot.handlers.inline import _store_inline_url_token
 
-    bot = MagicMock()
-    bot.get_me = AsyncMock(return_value=SimpleNamespace(username="mediasaveo_test_bot"))
-
-    iq = MagicMock()
-    iq.query = "https://example.com/clip.mp4"
-    iq.bot = bot
-    iq.answer = AsyncMock()
-
-    await handle_inline_query(iq, media_cache=None, compat_registry=None)
-    results = iq.answer.call_args.kwargs["results"]
-    deep_link = results[0].reply_markup.inline_keyboard[0][0].url
-    assert deep_link is not None
-    assert "?start=dl_" in deep_link
-    token_payload = deep_link.split("?start=", 1)[1]
-
+    token = await _store_inline_url_token("https://example.com/clip.mp4")
     captured: list[str] = []
 
     async def _fake_intake(message: Message, **kwargs: object) -> None:
@@ -380,10 +366,11 @@ async def test_inline_query_deep_link_consumed_by_start(
 
     monkeypatch.setattr("bot.handlers.start_help._process_url_intake", _fake_intake)
 
+    bot = MagicMock()
     msg = MagicMock(spec=Message)
     msg.from_user = SimpleNamespace(id=919, first_name="Eve", username="eve")
     msg.chat = SimpleNamespace(id=919, type="private")
-    msg.text = f"/start {token_payload}"
+    msg.text = f"/start dl_{token}"
     msg.bot = bot
 
     await handle_start(msg, user_repo=None)

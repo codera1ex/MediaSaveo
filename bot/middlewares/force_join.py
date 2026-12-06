@@ -85,8 +85,9 @@ class ForceJoinMiddleware(BaseMiddleware):
         if force_join is None or not force_join.is_enabled:
             return await handler(event, data)
 
-        # Group/supergroup chats never enforce DM channel force-join.
-        if _get_event_chat_type(event) in _GROUP_CHAT_TYPES:
+        # Group/supergroup chat messages/callbacks bypass DM force-join,
+        # but InlineQuery (@bot <url>) always enforces strict user verification.
+        if not isinstance(event, InlineQuery) and _get_event_chat_type(event) in _GROUP_CHAT_TYPES:
             return await handler(event, data)
 
         from_user = getattr(event, "from_user", None)
@@ -105,6 +106,30 @@ class ForceJoinMiddleware(BaseMiddleware):
         bot: Bot | None = data.get("bot")
         if bot is None:
             return await handler(event, data)
+
+        if isinstance(event, InlineQuery):
+            user_repo = data.get("user_repo")
+            if user_repo is not None:
+                get_user_fn = getattr(user_repo, "get_user", None)
+                if callable(get_user_fn):
+                    res = get_user_fn(user_id)
+                    existing_user = await res if inspect.isawaitable(res) else res
+                    if existing_user is None:
+                        await send_with_flood_guard(
+                            lambda: event.answer(
+                                results=[],
+                                cache_time=1,
+                                is_personal=True,
+                                button=InlineQueryResultsButton(
+                                    text="Start Bot & Join Channel",
+                                    start_parameter="join",
+                                ),
+                            ),
+                            scope="force_join_inline",
+                            chat_id=user_id,
+                            retry_once=False,
+                        )
+                        return None
 
         if await force_join.check_membership(bot, user_id):
             return await handler(event, data)
