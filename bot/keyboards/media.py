@@ -49,14 +49,14 @@ async def build_format_keyboard(
             )
         )
         footer.append(
-            InlineKeyboardButton(text="<< Back", callback_data=make_callback_data(back_token))
+            InlineKeyboardButton(text="⬅️ Back", callback_data=make_callback_data(back_token))
         )
 
     cancel_token = await store.create_token(
         CallbackPayload(user_id=user_id, job_id=job_id, action="cancel")
     )
     footer.append(
-        InlineKeyboardButton(text="Cancel", callback_data=make_callback_data(cancel_token))
+        InlineKeyboardButton(text="✖️ Cancel", callback_data=make_callback_data(cancel_token))
     )
     rows.append(footer)
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -105,7 +105,7 @@ async def build_multi_item_keyboard(
             CallbackPayload(user_id=user_id, job_id=job_id, action="page", page=safe_page - 1)
         )
         nav_row.append(
-            InlineKeyboardButton(text="<< Prev", callback_data=make_callback_data(prev_tok))
+            InlineKeyboardButton(text="⬅️ Prev", callback_data=make_callback_data(prev_tok))
         )
 
     noop_tok = await store.create_token(
@@ -113,7 +113,7 @@ async def build_multi_item_keyboard(
     )
     nav_row.append(
         InlineKeyboardButton(
-            text=f"Page {safe_page + 1}/{total_pages}",
+            text=f"📄 {safe_page + 1}/{total_pages}",
             callback_data=make_callback_data(noop_tok),
         )
     )
@@ -123,7 +123,7 @@ async def build_multi_item_keyboard(
             CallbackPayload(user_id=user_id, job_id=job_id, action="page", page=safe_page + 1)
         )
         nav_row.append(
-            InlineKeyboardButton(text="Next >>", callback_data=make_callback_data(next_tok))
+            InlineKeyboardButton(text="Next ➡️", callback_data=make_callback_data(next_tok))
         )
 
     rows.append(nav_row)
@@ -131,7 +131,9 @@ async def build_multi_item_keyboard(
     cancel_tok = await store.create_token(
         CallbackPayload(user_id=user_id, job_id=job_id, action="cancel")
     )
-    rows.append([InlineKeyboardButton(text="Cancel", callback_data=make_callback_data(cancel_tok))])
+    rows.append(
+        [InlineKeyboardButton(text="✖️ Cancel", callback_data=make_callback_data(cancel_tok))]
+    )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -147,7 +149,7 @@ async def build_cancel_keyboard(
     )
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="Cancel", callback_data=make_callback_data(cancel_tok))]
+            [InlineKeyboardButton(text="✖️ Cancel", callback_data=make_callback_data(cancel_tok))]
         ]
     )
 

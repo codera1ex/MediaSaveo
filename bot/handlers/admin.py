@@ -84,7 +84,7 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
 def _admin_back_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")]
+            [InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")]
         ]
     )
 
@@ -337,7 +337,7 @@ def _render_providers_panel(
     if len(lines) == 3:
         lines.append("✅ All providers <b>CLOSED</b> and active.")
     lines.append("</blockquote>")
-    buttons.append([InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")])
+    buttons.append([InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -380,15 +380,15 @@ async def _render_queue_panel(
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Clear Failed Jobs", callback_data="adm:clear_failed"),
-                InlineKeyboardButton(text="Clear Stuck (>30m)", callback_data="adm:clear_stuck"),
+                InlineKeyboardButton(text="🧹 Clear Failed", callback_data="adm:clear_failed"),
+                InlineKeyboardButton(text="⏱ Clear Stuck (>30m)", callback_data="adm:clear_stuck"),
             ],
             [
-                InlineKeyboardButton(text="Drain Queues", callback_data="adm:drain_queues"),
-                InlineKeyboardButton(text="Refresh Queue", callback_data="adm:queue"),
+                InlineKeyboardButton(text="🗑 Drain Queues", callback_data="adm:drain_queues"),
+                InlineKeyboardButton(text="🔄 Refresh Queue", callback_data="adm:queue"),
             ],
             [
-                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+                InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats"),
             ],
         ]
     )
@@ -423,8 +423,8 @@ async def _render_users_panel(user_repo: UserRepository | None) -> tuple[str, In
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Refresh Users", callback_data="adm:users"),
-                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+                InlineKeyboardButton(text="🔄 Refresh Users", callback_data="adm:users"),
+                InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats"),
             ]
         ]
     )
@@ -460,8 +460,8 @@ async def _render_groups_panel(
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Refresh Groups", callback_data="adm:groups"),
-                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+                InlineKeyboardButton(text="🔄 Refresh Groups", callback_data="adm:groups"),
+                InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats"),
             ]
         ]
     )
@@ -522,10 +522,10 @@ async def _render_failures_panel(
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Clear Failed", callback_data="adm:clear_failed"),
-                InlineKeyboardButton(text="Refresh", callback_data="adm:failures"),
+                InlineKeyboardButton(text="🧹 Clear Failed", callback_data="adm:clear_failed"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:failures"),
             ],
-            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
+            [InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")],
         ]
     )
     return "\n".join(lines), kb
@@ -572,10 +572,10 @@ async def _render_referrals_panel(
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Withdrawals", callback_data="adm:withdrawals"),
-                InlineKeyboardButton(text="Refresh", callback_data="adm:referrals"),
+                InlineKeyboardButton(text="⭐ Withdrawals", callback_data="adm:withdrawals"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:referrals"),
             ],
-            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
+            [InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")],
         ]
     )
     return "\n".join(lines), kb
@@ -604,11 +604,11 @@ async def _render_withdrawals_panel(
             buttons.append(
                 [
                     InlineKeyboardButton(
-                        text=f"Approve #{wd_id} ({amt}⭐)",
+                        text=f"✅ Approve #{wd_id} ({amt}⭐)",
                         callback_data=f"adm:wd_approve:{wd_id}",
                     ),
                     InlineKeyboardButton(
-                        text=f"Reject #{wd_id}",
+                        text=f"❌ Reject #{wd_id}",
                         callback_data=f"adm:wd_reject:{wd_id}",
                     ),
                 ]
@@ -616,8 +616,8 @@ async def _render_withdrawals_panel(
     lines.append("</blockquote>")
     buttons.append(
         [
-            InlineKeyboardButton(text="Refresh", callback_data="adm:withdrawals"),
-            InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+            InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:withdrawals"),
+            InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats"),
         ]
     )
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -672,10 +672,10 @@ async def _render_cache_panel(redis_client: Redis | None) -> tuple[str, InlineKe
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Purge Safe Cache", callback_data="adm:purge_cache"),
-                InlineKeyboardButton(text="Refresh", callback_data="adm:cache"),
+                InlineKeyboardButton(text="🧹 Purge Safe Cache", callback_data="adm:purge_cache"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:cache"),
             ],
-            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
+            [InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")],
         ]
     )
     return "\n".join(lines), kb
@@ -858,12 +858,12 @@ async def handle_admin_user_lookup(
     badge = "🚫 BANNED" if user.is_banned else "✅ ACTIVE"
     toggle_btn = (
         InlineKeyboardButton(
-            text="Unban User",
+            text="✅ Unban User",
             callback_data=f"adm:user_unban:{user.telegram_user_id}",
         )
         if user.is_banned
         else InlineKeyboardButton(
-            text="Ban User",
+            text="🚫 Ban User",
             callback_data=f"adm:user_ban:{user.telegram_user_id}",
         )
     )
@@ -872,11 +872,11 @@ async def handle_admin_user_lookup(
             [
                 toggle_btn,
                 InlineKeyboardButton(
-                    text="Reset Rate Limit",
+                    text="🔄 Reset Rate Limit",
                     callback_data=f"adm:user_reset_rl:{user.telegram_user_id}",
                 ),
             ],
-            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
+            [InlineKeyboardButton(text="⬅️ Control Center", callback_data="adm:stats")],
         ]
     )
     await message.answer(

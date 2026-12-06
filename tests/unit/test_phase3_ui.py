@@ -127,10 +127,10 @@ async def test_keyboards_enforce_64_byte_callback_limit_and_pagination() -> None
         page_size=5,
     )
     texts = [btn.text for row in multi_kb.inline_keyboard for btn in row]
-    assert "<< Prev" in texts
-    assert "Page 2/3" in texts
-    assert "Next >>" in texts
-    assert "Cancel" in texts
+    assert "⬅️ Prev" in texts
+    assert "📄 2/3" in texts
+    assert "Next ➡️" in texts
+    assert "✖️ Cancel" in texts
 
     for row in multi_kb.inline_keyboard:
         assert len(row) <= 3
@@ -146,8 +146,8 @@ async def test_keyboards_enforce_64_byte_callback_limit_and_pagination() -> None
         show_back=True,
     )
     fmt_texts = [btn.text for row in fmt_kb.inline_keyboard for btn in row]
-    assert "<< Back" in fmt_texts
-    assert "Cancel" in fmt_texts
+    assert "⬅️ Back" in fmt_texts
+    assert "✖️ Cancel" in fmt_texts
 
 
 def test_html_escaping_in_ui_cards() -> None:

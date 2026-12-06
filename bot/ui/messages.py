@@ -18,43 +18,47 @@ def format_duration(seconds: int | None) -> str:
 
 
 def build_start_message(first_name: str | None = None) -> str:
-    """Build a short, clean quote-styled welcome card."""
-    greeting = f"Hey <b>{escape(first_name)}</b>" if first_name else "Welcome"
+    """Build a short, point-to-point quote-styled welcome card."""
+    greeting = (
+        f"Hey <b>{escape(first_name)}</b> — send any public link."
+        if first_name
+        else "Send any public link."
+    )
     return (
         "<b>Media Saveo Bot</b>\n"
-        f"{greeting} — drop any public link to download video, audio, or files.\n\n"
+        f"{greeting}\n\n"
         "<blockquote>"
-        "• Fast HD video &amp; MP3 audio downloads\n"
-        "• Works in DM, Groups &amp; Inline mode\n"
-        "• Invite friends to earn <b>2 ⭐</b> per verified join"
+        "• HD video &amp; MP3 audio\n"
+        "• DM, Groups &amp; Inline mode\n"
+        "• Earn <b>2 ⭐</b> per verified invite"
         "</blockquote>"
     )
 
 
 def build_help_message() -> str:
-    """Build a short, clean quote-styled guide card."""
+    """Build a short, point-to-point guide card."""
     return (
-        "<b>Help &amp; Usage</b>\n\n"
+        "📖 <b>Help &amp; Usage</b>\n\n"
         "<blockquote>"
-        "• Send any public link directly in chat\n"
-        "• Choose your preferred video quality or MP3 audio\n"
-        "• Tag this bot in groups or use inline mode anytime"
+        "• Paste any public link in DM or group\n"
+        "• Pick video quality or MP3 audio\n"
+        "• Tag the bot in groups or use inline mode"
         "</blockquote>\n\n"
         "<blockquote>"
-        "• Max file size: <code>2 GB</code>\n"
-        "• TeraBox files auto-delete after <code>1 hour</code>"
+        "• Max size: <code>2 GB</code>\n"
+        "• TeraBox auto-delete: <code>1 hour</code>"
         "</blockquote>"
     )
 
 
 def build_limits_message() -> str:
-    """Build a short, clean quote-styled limits card."""
+    """Build a short, point-to-point limits card."""
     return (
-        "<b>Limits &amp; Rules</b>\n\n"
+        "⚡ <b>Limits &amp; Rules</b>\n\n"
         "<blockquote>"
-        "• Standard delivery up to <b>50 MB</b> · Large files up to <b>2 GB</b>\n"
-        "• Up to <b>2</b> active downloads at a time\n"
-        "• TeraBox files auto-delete in <b>1 hour</b>"
+        "• Standard up to <b>50 MB</b> · Large up to <b>2 GB</b>\n"
+        "• Up to <b>2</b> active downloads at once\n"
+        "• TeraBox files expire in <b>1 hour</b>"
         "</blockquote>"
     )
 
@@ -62,15 +66,15 @@ def build_limits_message() -> str:
 def build_channel_locked_card(channel_url: str | None = None) -> str:
     """Build the Force-Join locked prompt card."""
     channel_hint = (
-        f'Join <a href="{escape(channel_url)}">our official channel</a> and tap '
-        "<b>I Joined — Verify</b> to unlock instant downloads."
+        f'Join <a href="{escape(channel_url)}">our channel</a>, then tap '
+        "<b>Verify</b> to unlock."
         if channel_url
-        else "Join our official channel and tap <b>I Joined — Verify</b> to unlock downloads."
+        else "Join our channel, then tap <b>Verify</b> to unlock."
     )
     return (
         "🔒 <b>Channel Membership Required</b>\n\n"
         f"<blockquote>{channel_hint}</blockquote>\n"
-        "<i>Access stays unlocked as long as you remain subscribed.</i>"
+        "<i>Stay subscribed to keep access active.</i>"
     )
 
 
@@ -85,7 +89,7 @@ def build_single_item_card(item: MediaItem, provider_id: str) -> str:
         f"🏷 Source: <code>{safe_provider}</code>\n"
         f"⏱ Duration: <code>{escape(duration)}</code>"
         "</blockquote>\n"
-        "Select your preferred format below:"
+        "Pick a format below:"
     )
 
 
@@ -117,7 +121,7 @@ def build_multi_item_page_card(
         )
     lines.append("</blockquote>")
     lines.append("")
-    lines.append("Tap a number below to pick quality:")
+    lines.append("Tap a number to pick quality:")
     return "\n".join(lines)
 
 
@@ -135,7 +139,7 @@ def build_status_card(jobs: list[JobStatusSnapshot]) -> str:
     if not jobs:
         return (
             "📊 <b>Active Jobs</b>  ·  <code>Idle</code>\n\n"
-            "<blockquote>You have no active downloads right now.\n"
+            "<blockquote>No active downloads.\n"
             "Send any supported link to start.</blockquote>"
         )
 
@@ -180,6 +184,5 @@ def build_referral_card(
         f"• Speed Boost: <b>+{boost}</b> req/min{pending_line}"
         "</blockquote>\n\n"
         f"<blockquote>{link_block}</blockquote>\n"
-        "<i>Stars credit once your friend joins the required channel. "
-        "Tap Withdraw below to redeem.</i>"
+        "<i>Credits on verified channel join. Tap Withdraw to redeem.</i>"
     )

@@ -229,7 +229,12 @@ async def handle_inline_query(
         open_markup = (
             InlineKeyboardMarkup(
                 inline_keyboard=[
-                    [InlineKeyboardButton(text="Open Bot", url=f"https://t.me/{resolved_username}")]
+                    [
+                        InlineKeyboardButton(
+                            text="🤖 Open Bot",
+                            url=f"https://t.me/{resolved_username}",
+                        )
+                    ]
                 ]
             )
             if resolved_username
