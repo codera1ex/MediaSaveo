@@ -93,12 +93,35 @@ class BotTokenMTProtoUploader:
         self._upload_concurrency = max(1, min(12, upload_concurrency))
         self._client: TelegramClient | None = None
         self._last_message_ids: list[int] = []
+        self._task_message_ids: dict[int, list[int]] = {}
+
+    @staticmethod
+    def _current_task_key() -> int | None:
+        task = asyncio.current_task()
+        return id(task) if task is not None else None
+
+    def _reset_message_ids(self) -> None:
+        key = self._current_task_key()
+        if key is not None:
+            self._task_message_ids[key] = []
+        else:
+            self._last_message_ids.clear()
 
     def pop_last_message_ids(self) -> tuple[int, ...]:
-        """Return and clear Telegram message IDs created by the most recent upload."""
+        """Return and clear Telegram message IDs created by the current task's upload."""
+        key = self._current_task_key()
+        if key is not None and key in self._task_message_ids:
+            return tuple(self._task_message_ids.pop(key))
         ids = tuple(self._last_message_ids)
         self._last_message_ids.clear()
         return ids
+
+    def _record_message_id(self, msg_id: int) -> None:
+        key = self._current_task_key()
+        if key is not None:
+            self._task_message_ids.setdefault(key, []).append(msg_id)
+        else:
+            self._last_message_ids.append(msg_id)
 
     async def start(self) -> None:
         """Initialize and authenticate Telethon strictly with bot_token."""
@@ -256,7 +279,7 @@ class BotTokenMTProtoUploader:
             if progress_cb is not None:
                 await progress_cb(sent, total)
 
-        self._last_message_ids.clear()
+        self._reset_message_ids()
         cb = _progress if progress_cb is not None else None
         raw_thumb = getattr(output, "thumbnail_path", None)
         thumb_arg = (
@@ -350,7 +373,7 @@ class BotTokenMTProtoUploader:
 
         msg_id = getattr(msg, "id", None)
         if isinstance(msg_id, int):
-            self._last_message_ids.append(msg_id)
+            self._record_message_id(msg_id)
 
         # Telethon messages do not expose Bot-API string file_id directly;
         # return document id string if available or None so caller handles safely.

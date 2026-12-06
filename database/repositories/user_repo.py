@@ -317,9 +317,12 @@ class UserRepository:
         user_id: int,
         amount_stars: int | None = None,
     ) -> tuple[bool, str, StarWithdrawal | None]:
-        """Deduct stars and create a pending withdrawal request (min 15 stars)."""
+        """Atomically deduct stars and create a pending withdrawal request (min 15 stars)."""
         async with self._session_factory() as session:
-            user = await session.get(User, user_id)
+            stmt = select(User).where(User.telegram_user_id == user_id)
+            if session.bind is not None and session.bind.dialect.name == "postgresql":
+                stmt = stmt.with_for_update()
+            user = (await session.execute(stmt)).scalar_one_or_none()
             if user is None:
                 return False, "User record not found. Send /start first.", None
             balance = int(user.star_balance or 0)
@@ -330,13 +333,21 @@ class UserRepository:
                     f"Minimum withdrawal is {MIN_WITHDRAW_STARS} stars (you have {balance}).",
                     None,
                 )
-            if balance < target:
+            upd = (
+                update(User)
+                .where(User.telegram_user_id == user_id, User.star_balance >= target)
+                .values(star_balance=User.star_balance - target)
+            )
+            res = await session.execute(upd)
+            if int(getattr(res, "rowcount", 0) or 0) == 0:
+                await session.rollback()
+                fresh = await session.get(User, user_id)
+                avail = int(fresh.star_balance or 0) if fresh else 0
                 return (
                     False,
-                    f"Insufficient stars: requested {target}, available {balance}.",
+                    f"Insufficient stars: requested {target}, available {avail}.",
                     None,
                 )
-            user.star_balance = balance - target
             wd = StarWithdrawal(user_id=user_id, amount_stars=target, status="pending")
             session.add(wd)
             await session.commit()

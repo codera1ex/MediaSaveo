@@ -717,6 +717,28 @@ class _SSRFGuardedYoutubeDL(yt_dlp.YoutubeDL):  # type: ignore[misc]
                 raise yt_dlp.utils.DownloadError(f"SSRF blocked: {exc}") from exc
         return super().urlopen(req)
 
+    def validate_extracted_urls(self, info: dict[str, Any]) -> None:
+        """Validate extracted media/manifest URLs against SSRF before downstream use."""
+        candidates: list[str] = []
+        for key in ("url", "manifest_url"):
+            val = info.get(key)
+            if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
+                candidates.append(val)
+        for fmt in info.get("formats") or []:
+            if isinstance(fmt, dict):
+                for key in ("url", "manifest_url"):
+                    val = fmt.get(key)
+                    if isinstance(val, str) and val.strip().lower().startswith(("http://", "https://")):
+                        candidates.append(val)
+        for raw_url in candidates[:50]:
+            try:
+                validate_url_sync(
+                    raw_url,
+                    allow_non_standard_ports=self._allow_non_standard_ports,
+                )
+            except SSRFError as exc:
+                raise yt_dlp.utils.DownloadError(f"SSRF blocked: {exc}") from exc
+
 
 class YtDlpAdapter(BaseProviderAdapter):
     """Non-blocking yt-dlp adapter with SSRF validation, playlist caps, and operator cookies."""
@@ -867,6 +889,7 @@ class YtDlpAdapter(BaseProviderAdapter):
             info = ydl.extract_info(url, download=False)
             if not isinstance(info, dict):
                 return {}
+            ydl.validate_extracted_urls(info)
             return info
 
     def _download_sync(

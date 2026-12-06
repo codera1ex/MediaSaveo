@@ -34,6 +34,7 @@ from core.providers.range_downloader import (
 from core.providers.webpage_fallback import DEFAULT_BROWSER_USER_AGENT
 from core.security.ssrf import (
     SSRFError,
+    SSRFValidatingNetworkBackend,
     ValidatedTarget,
     create_ssrf_safe_http_client,
     validate_proxy_url,
@@ -451,12 +452,19 @@ class TeraboxProvider(BaseProviderAdapter):
             )
         except ImportError as exc:
             try:
-                validate_proxy_url(
+                trusted_ep = validate_proxy_url(
                     proxy_url,
                     trusted_proxy_url=self._operator_terabox_proxy_url,
                 )
                 httpx_socks = importlib.import_module("httpx_socks")
                 transport = httpx_socks.AsyncProxyTransport.from_url(proxy_url)
+                pool = getattr(transport, "_pool", None)
+                if pool is not None and hasattr(pool, "_network_backend"):
+                    pool._network_backend = SSRFValidatingNetworkBackend(
+                        inner=getattr(pool, "_network_backend", None),
+                        allow_non_standard_ports=self._allow_non_standard_ports,
+                        trusted_proxy_endpoint=trusted_ep,
+                    )
                 return httpx.AsyncClient(
                     transport=transport,
                     timeout=timeout,

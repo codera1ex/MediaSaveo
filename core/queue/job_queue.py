@@ -16,7 +16,13 @@ from redis.asyncio import Redis
 from core.contracts.media import DiscoveryResult
 
 DISCOVERY_QUEUE_KEY = "queue:discover"
+DISCOVERY_INFLIGHT_KEY = "queue:discover:inflight"
+DISCOVERY_LEASES_KEY = "queue:discover:leases"
+DISCOVERY_OWNERS_KEY = "queue:discover:owners"
 BROWSER_DISCOVERY_QUEUE_KEY = "queue:browser_discover"
+BROWSER_INFLIGHT_KEY = "queue:browser_discover:inflight"
+BROWSER_LEASES_KEY = "queue:browser_discover:leases"
+BROWSER_OWNERS_KEY = "queue:browser_discover:owners"
 PROCESSING_QUEUE_KEY = "queue:process"
 PROCESSING_INFLIGHT_KEY = "queue:process:inflight"
 PROCESSING_LEASES_KEY = "queue:process:leases"
@@ -114,6 +120,14 @@ class ProgressEvent(BaseModel):
 
 
 @dataclass(frozen=True, slots=True)
+class ClaimedDiscoveryTask:
+    """Leased discovery or browser-discovery task with its unique worker claim owner token."""
+
+    task: DiscoveryTask
+    owner_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimedProcessingTask:
     """Leased processing task with its unique worker claim owner token."""
 
@@ -202,6 +216,7 @@ class RedisJobQueue:
 
     def __init__(self, redis_client: Redis) -> None:
         self._redis = redis_client
+        self._fallback_lock = asyncio.Lock()
 
     @staticmethod
     def _active_user_set(user_id: int) -> str:
@@ -260,15 +275,65 @@ class RedisJobQueue:
         await cast(Awaitable[int], self._redis.lpush(DISCOVERY_QUEUE_KEY, task.model_dump_json()))
 
     async def dequeue_discovery(self, timeout_seconds: int = 5) -> DiscoveryTask | None:
-        """Pop a discovery task from Redis with blocking timeout."""
-        res = await cast(
-            Awaitable[tuple[str, str] | None],
-            self._redis.brpop([DISCOVERY_QUEUE_KEY], timeout=timeout_seconds),
+        """Claim a discovery task (backward-compatible wrapper)."""
+        claimed = await self.claim_discovery(timeout_seconds=timeout_seconds)
+        return claimed.task if claimed is not None else None
+
+    async def claim_discovery(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        owner_id: str | None = None,
+        now_ts: float | None = None,
+    ) -> ClaimedDiscoveryTask | None:
+        """Atomically claim a discovery task with a worker lease."""
+        return await self._claim_discovery_from_queue(
+            queue_key=DISCOVERY_QUEUE_KEY,
+            inflight_key=DISCOVERY_INFLIGHT_KEY,
+            leases_key=DISCOVERY_LEASES_KEY,
+            owners_key=DISCOVERY_OWNERS_KEY,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            owner_id=owner_id,
+            now_ts=now_ts,
         )
-        if not res:
-            return None
-        _, raw = res
-        return DiscoveryTask.model_validate_json(raw)
+
+    async def ack_discovery(self, job_id: str, *, owner_id: str | None = None) -> bool:
+        """Idempotently acknowledge completion of a claimed discovery task."""
+        return await self._ack_queue(
+            inflight_key=DISCOVERY_INFLIGHT_KEY,
+            leases_key=DISCOVERY_LEASES_KEY,
+            owners_key=DISCOVERY_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
+
+    async def requeue_claimed_discovery(
+        self, job_id: str, *, owner_id: str | None = None
+    ) -> bool:
+        """Return a claimed discovery task back to the pending queue."""
+        return await self._requeue_claimed_queue(
+            queue_key=DISCOVERY_QUEUE_KEY,
+            inflight_key=DISCOVERY_INFLIGHT_KEY,
+            leases_key=DISCOVERY_LEASES_KEY,
+            owners_key=DISCOVERY_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
+
+    async def recover_expired_discovery_leases(
+        self, *, now_ts: float | None = None, limit: int = 50
+    ) -> list[str]:
+        """Requeue discovery tasks whose worker leases have expired."""
+        return await self._recover_queue_leases(
+            queue_key=DISCOVERY_QUEUE_KEY,
+            inflight_key=DISCOVERY_INFLIGHT_KEY,
+            leases_key=DISCOVERY_LEASES_KEY,
+            owners_key=DISCOVERY_OWNERS_KEY,
+            now_ts=now_ts,
+            limit=limit,
+        )
 
     async def enqueue_browser_discovery(self, task: DiscoveryTask) -> None:
         """Push a JS-rendered discovery task onto the isolated browser queue."""
@@ -278,15 +343,95 @@ class RedisJobQueue:
         )
 
     async def dequeue_browser_discovery(self, timeout_seconds: int = 5) -> DiscoveryTask | None:
-        """Pop a browser discovery task from Redis with blocking timeout."""
-        res = await cast(
-            Awaitable[tuple[str, str] | None],
-            self._redis.brpop([BROWSER_DISCOVERY_QUEUE_KEY], timeout=timeout_seconds),
+        """Claim a browser discovery task (backward-compatible wrapper)."""
+        claimed = await self.claim_browser_discovery(timeout_seconds=timeout_seconds)
+        return claimed.task if claimed is not None else None
+
+    async def claim_browser_discovery(
+        self,
+        *,
+        timeout_seconds: float = 5.0,
+        lease_seconds: float = DEFAULT_LEASE_SECONDS,
+        owner_id: str | None = None,
+        now_ts: float | None = None,
+    ) -> ClaimedDiscoveryTask | None:
+        """Atomically claim a browser discovery task with a worker lease."""
+        return await self._claim_discovery_from_queue(
+            queue_key=BROWSER_DISCOVERY_QUEUE_KEY,
+            inflight_key=BROWSER_INFLIGHT_KEY,
+            leases_key=BROWSER_LEASES_KEY,
+            owners_key=BROWSER_OWNERS_KEY,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            owner_id=owner_id,
+            now_ts=now_ts,
         )
-        if not res:
+
+    async def ack_browser_discovery(self, job_id: str, *, owner_id: str | None = None) -> bool:
+        """Idempotently acknowledge completion of a claimed browser discovery task."""
+        return await self._ack_queue(
+            inflight_key=BROWSER_INFLIGHT_KEY,
+            leases_key=BROWSER_LEASES_KEY,
+            owners_key=BROWSER_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
+
+    async def requeue_claimed_browser_discovery(
+        self, job_id: str, *, owner_id: str | None = None
+    ) -> bool:
+        """Return a claimed browser discovery task back to the pending queue."""
+        return await self._requeue_claimed_queue(
+            queue_key=BROWSER_DISCOVERY_QUEUE_KEY,
+            inflight_key=BROWSER_INFLIGHT_KEY,
+            leases_key=BROWSER_LEASES_KEY,
+            owners_key=BROWSER_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
+
+    async def recover_expired_browser_discovery_leases(
+        self, *, now_ts: float | None = None, limit: int = 50
+    ) -> list[str]:
+        """Requeue browser discovery tasks whose worker leases have expired."""
+        return await self._recover_queue_leases(
+            queue_key=BROWSER_DISCOVERY_QUEUE_KEY,
+            inflight_key=BROWSER_INFLIGHT_KEY,
+            leases_key=BROWSER_LEASES_KEY,
+            owners_key=BROWSER_OWNERS_KEY,
+            now_ts=now_ts,
+            limit=limit,
+        )
+
+    async def _claim_discovery_from_queue(
+        self,
+        *,
+        queue_key: str,
+        inflight_key: str,
+        leases_key: str,
+        owners_key: str,
+        timeout_seconds: float,
+        lease_seconds: float,
+        owner_id: str | None,
+        now_ts: float | None,
+    ) -> ClaimedDiscoveryTask | None:
+        raw_claimed = await self._claim_raw_from_queue(
+            queue_key=queue_key,
+            inflight_key=inflight_key,
+            leases_key=leases_key,
+            owners_key=owners_key,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            owner_id=owner_id,
+            now_ts=now_ts,
+        )
+        if raw_claimed is None:
             return None
-        _, raw = res
-        return DiscoveryTask.model_validate_json(raw)
+        raw_json, worker_owner = raw_claimed
+        return ClaimedDiscoveryTask(
+            task=DiscoveryTask.model_validate_json(raw_json),
+            owner_id=worker_owner,
+        )
 
     async def enqueue_processing(self, task: ProcessingTask) -> None:
         """Push a processing task onto Redis."""
@@ -297,6 +442,207 @@ class RedisJobQueue:
         claimed = await self.claim_processing(timeout_seconds=timeout_seconds)
         return claimed.task if claimed is not None else None
 
+    async def _claim_raw_from_queue(
+        self,
+        *,
+        queue_key: str,
+        inflight_key: str,
+        leases_key: str,
+        owners_key: str,
+        timeout_seconds: float,
+        lease_seconds: float,
+        owner_id: str | None,
+        now_ts: float | None,
+    ) -> tuple[str, str] | None:
+        worker_owner = owner_id or secrets.token_hex(12)
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+
+        while True:
+            ts = now_ts if now_ts is not None else time.time()
+            expires_at = ts + max(1.0, float(lease_seconds))
+
+            if hasattr(self._redis, "eval"):
+                with contextlib.suppress(NotImplementedError):
+                    raw_res = await cast(
+                        Awaitable[list[str] | None],
+                        self._redis.eval(
+                            _CLAIM_PROCESSING_LUA,
+                            4,
+                            queue_key,
+                            inflight_key,
+                            leases_key,
+                            owners_key,
+                            f"{expires_at:.6f}",
+                            worker_owner,
+                        ),
+                    )
+                    if raw_res and len(raw_res) == 2:
+                        return str(raw_res[1]), worker_owner
+
+            if not hasattr(self._redis, "eval"):
+                async with self._fallback_lock:
+                    raw: str | None = None
+                    if hasattr(self._redis, "rpop"):
+                        raw = await cast(Awaitable[str | None], self._redis.rpop(queue_key))
+                    elif hasattr(self._redis, "brpop"):
+                        bres = await cast(
+                            Awaitable[tuple[str, str] | None],
+                            self._redis.brpop(
+                                [queue_key],
+                                timeout=max(1, int(timeout_seconds)),
+                            ),
+                        )
+                        raw = bres[1] if bres else None
+                    if raw:
+                        parsed = json.loads(raw)
+                        jid = str(parsed["job_id"])
+                        if hasattr(self._redis, "hset") and hasattr(self._redis, "zadd"):
+                            await cast(
+                                Awaitable[int],
+                                self._redis.hset(inflight_key, jid, raw),
+                            )
+                            await cast(
+                                Awaitable[int],
+                                self._redis.zadd(leases_key, {jid: expires_at}),
+                            )
+                            await cast(
+                                Awaitable[int],
+                                self._redis.hset(owners_key, jid, worker_owner),
+                            )
+                        return raw, worker_owner
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(0.2, remaining))
+
+    async def _ack_queue(
+        self,
+        *,
+        inflight_key: str,
+        leases_key: str,
+        owners_key: str,
+        job_id: str,
+        owner_id: str | None = None,
+    ) -> bool:
+        owner_arg = owner_id or ""
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _ACK_PROCESSING_LUA,
+                        3,
+                        inflight_key,
+                        leases_key,
+                        owners_key,
+                        job_id,
+                        owner_arg,
+                    ),
+                )
+                return bool(int(res))
+        async with self._fallback_lock:
+            if not hasattr(self._redis, "hdel"):
+                return True
+            if owner_arg and hasattr(self._redis, "hget"):
+                cur = await cast(Awaitable[str | None], self._redis.hget(owners_key, job_id))
+                if cur is not None and cur != owner_arg:
+                    return False
+            removed = int(await cast(Awaitable[int], self._redis.hdel(inflight_key, job_id)))
+            if hasattr(self._redis, "zrem"):
+                await cast(Awaitable[int], self._redis.zrem(leases_key, job_id))
+            await cast(Awaitable[int], self._redis.hdel(owners_key, job_id))
+            return removed > 0
+
+    async def _requeue_claimed_queue(
+        self,
+        *,
+        queue_key: str,
+        inflight_key: str,
+        leases_key: str,
+        owners_key: str,
+        job_id: str,
+        owner_id: str | None = None,
+    ) -> bool:
+        owner_arg = owner_id or ""
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(
+                    Awaitable[int],
+                    self._redis.eval(
+                        _REQUEUE_CLAIMED_LUA,
+                        4,
+                        queue_key,
+                        inflight_key,
+                        leases_key,
+                        owners_key,
+                        job_id,
+                        owner_arg,
+                    ),
+                )
+                return bool(int(res))
+        async with self._fallback_lock:
+            if not hasattr(self._redis, "hget"):
+                return False
+            if owner_arg:
+                cur = await cast(Awaitable[str | None], self._redis.hget(owners_key, job_id))
+                if cur is not None and cur != owner_arg:
+                    return False
+            raw = await cast(Awaitable[str | None], self._redis.hget(inflight_key, job_id))
+            await cast(Awaitable[int], self._redis.hdel(inflight_key, job_id))
+            await cast(Awaitable[int], self._redis.zrem(leases_key, job_id))
+            await cast(Awaitable[int], self._redis.hdel(owners_key, job_id))
+            if raw:
+                await cast(Awaitable[int], self._redis.lpush(queue_key, raw))
+                return True
+            return False
+
+    async def _recover_queue_leases(
+        self,
+        *,
+        queue_key: str,
+        inflight_key: str,
+        leases_key: str,
+        owners_key: str,
+        now_ts: float | None = None,
+        limit: int = 50,
+    ) -> list[str]:
+        ts = now_ts if now_ts is not None else time.time()
+        if hasattr(self._redis, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                recovered = await cast(
+                    Awaitable[list[str]],
+                    self._redis.eval(
+                        _RECOVER_EXPIRED_LEASES_LUA,
+                        4,
+                        queue_key,
+                        inflight_key,
+                        leases_key,
+                        owners_key,
+                        f"{ts:.6f}",
+                        str(max(1, limit)),
+                    ),
+                )
+                return [str(j) for j in (recovered or [])]
+        async with self._fallback_lock:
+            if not hasattr(self._redis, "zrangebyscore"):
+                return []
+            expired = await cast(
+                Awaitable[list[str]],
+                self._redis.zrangebyscore(leases_key, "-inf", ts, start=0, num=limit),
+            )
+            recovered_ids: list[str] = []
+            for jid in expired:
+                jid_str = str(jid)
+                raw = await cast(Awaitable[str | None], self._redis.hget(inflight_key, jid_str))
+                await cast(Awaitable[int], self._redis.zrem(leases_key, jid_str))
+                await cast(Awaitable[int], self._redis.hdel(inflight_key, jid_str))
+                await cast(Awaitable[int], self._redis.hdel(owners_key, jid_str))
+                if raw:
+                    await cast(Awaitable[int], self._redis.lpush(queue_key, raw))
+                    recovered_ids.append(jid_str)
+            return recovered_ids
+
     async def claim_processing(
         self,
         *,
@@ -306,71 +652,23 @@ class RedisJobQueue:
         now_ts: float | None = None,
     ) -> ClaimedProcessingTask | None:
         """Atomically claim a processing task with a worker lease (at-least-once)."""
-        worker_owner = owner_id or secrets.token_hex(12)
-        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
-
-        while True:
-            ts = now_ts if now_ts is not None else time.time()
-            expires_at = ts + max(1.0, float(lease_seconds))
-            claimed_pair: tuple[str, str] | None = None
-
-            if hasattr(self._redis, "eval"):
-                with contextlib.suppress(NotImplementedError):
-                    raw_res = await cast(
-                        Awaitable[list[str] | None],
-                        self._redis.eval(
-                            _CLAIM_PROCESSING_LUA,
-                            4,
-                            PROCESSING_QUEUE_KEY,
-                            PROCESSING_INFLIGHT_KEY,
-                            PROCESSING_LEASES_KEY,
-                            PROCESSING_OWNERS_KEY,
-                            f"{expires_at:.6f}",
-                            worker_owner,
-                        ),
-                    )
-                    if raw_res and len(raw_res) == 2:
-                        claimed_pair = (str(raw_res[0]), str(raw_res[1]))
-                    if claimed_pair is not None:
-                        task = ProcessingTask.model_validate_json(claimed_pair[1])
-                        return ClaimedProcessingTask(task=task, owner_id=worker_owner)
-
-            if claimed_pair is None and not hasattr(self._redis, "eval"):
-                raw: str | None = None
-                if hasattr(self._redis, "rpop"):
-                    raw = await cast(Awaitable[str | None], self._redis.rpop(PROCESSING_QUEUE_KEY))
-                elif hasattr(self._redis, "brpop"):
-                    bres = await cast(
-                        Awaitable[tuple[str, str] | None],
-                        self._redis.brpop(
-                            [PROCESSING_QUEUE_KEY],
-                            timeout=max(1, int(timeout_seconds)),
-                        ),
-                    )
-                    raw = bres[1] if bres else None
-                if raw:
-                    parsed = json.loads(raw)
-                    jid = str(parsed["job_id"])
-                    if hasattr(self._redis, "hset") and hasattr(self._redis, "zadd"):
-                        await cast(
-                            Awaitable[int],
-                            self._redis.hset(PROCESSING_INFLIGHT_KEY, jid, raw),
-                        )
-                        await cast(
-                            Awaitable[int],
-                            self._redis.zadd(PROCESSING_LEASES_KEY, {jid: expires_at}),
-                        )
-                        await cast(
-                            Awaitable[int],
-                            self._redis.hset(PROCESSING_OWNERS_KEY, jid, worker_owner),
-                        )
-                    task = ProcessingTask.model_validate_json(raw)
-                    return ClaimedProcessingTask(task=task, owner_id=worker_owner)
-
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            await asyncio.sleep(min(0.2, remaining))
+        raw_claimed = await self._claim_raw_from_queue(
+            queue_key=PROCESSING_QUEUE_KEY,
+            inflight_key=PROCESSING_INFLIGHT_KEY,
+            leases_key=PROCESSING_LEASES_KEY,
+            owners_key=PROCESSING_OWNERS_KEY,
+            timeout_seconds=timeout_seconds,
+            lease_seconds=lease_seconds,
+            owner_id=owner_id,
+            now_ts=now_ts,
+        )
+        if raw_claimed is None:
+            return None
+        raw_json, worker_owner = raw_claimed
+        return ClaimedProcessingTask(
+            task=ProcessingTask.model_validate_json(raw_json),
+            owner_id=worker_owner,
+        )
 
     async def renew_processing_lease(
         self,
@@ -398,38 +696,26 @@ class RedisJobQueue:
                     ),
                 )
                 return bool(int(res))
-        cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
-        if cur != owner_id:
-            return False
-        await cast(Awaitable[int], self._redis.zadd(PROCESSING_LEASES_KEY, {job_id: expires_at}))
-        return True
+        async with self._fallback_lock:
+            cur = await cast(
+                Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id)
+            )
+            if cur != owner_id:
+                return False
+            await cast(
+                Awaitable[int], self._redis.zadd(PROCESSING_LEASES_KEY, {job_id: expires_at})
+            )
+            return True
 
     async def ack_processing(self, job_id: str, *, owner_id: str | None = None) -> bool:
         """Idempotently acknowledge terminal completion of a claimed job."""
-        owner_arg = owner_id or ""
-        if hasattr(self._redis, "eval"):
-            with contextlib.suppress(NotImplementedError):
-                res = await cast(
-                    Awaitable[int],
-                    self._redis.eval(
-                        _ACK_PROCESSING_LUA,
-                        3,
-                        PROCESSING_INFLIGHT_KEY,
-                        PROCESSING_LEASES_KEY,
-                        PROCESSING_OWNERS_KEY,
-                        job_id,
-                        owner_arg,
-                    ),
-                )
-                return bool(int(res))
-        if owner_arg:
-            cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
-            if cur is not None and cur != owner_arg:
-                return False
-        removed = int(await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, job_id)))
-        await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, job_id))
-        await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, job_id))
-        return removed > 0
+        return await self._ack_queue(
+            inflight_key=PROCESSING_INFLIGHT_KEY,
+            leases_key=PROCESSING_LEASES_KEY,
+            owners_key=PROCESSING_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
 
     async def requeue_claimed_processing(
         self,
@@ -438,35 +724,14 @@ class RedisJobQueue:
         owner_id: str | None = None,
     ) -> bool:
         """Safely return a claimed job back to the pending queue (e.g., on graceful shutdown)."""
-        owner_arg = owner_id or ""
-        if hasattr(self._redis, "eval"):
-            with contextlib.suppress(NotImplementedError):
-                res = await cast(
-                    Awaitable[int],
-                    self._redis.eval(
-                        _REQUEUE_CLAIMED_LUA,
-                        4,
-                        PROCESSING_QUEUE_KEY,
-                        PROCESSING_INFLIGHT_KEY,
-                        PROCESSING_LEASES_KEY,
-                        PROCESSING_OWNERS_KEY,
-                        job_id,
-                        owner_arg,
-                    ),
-                )
-                return bool(int(res))
-        if owner_arg:
-            cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
-            if cur is not None and cur != owner_arg:
-                return False
-        raw = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_INFLIGHT_KEY, job_id))
-        await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, job_id))
-        await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, job_id))
-        await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, job_id))
-        if raw:
-            await cast(Awaitable[int], self._redis.lpush(PROCESSING_QUEUE_KEY, raw))
-            return True
-        return False
+        return await self._requeue_claimed_queue(
+            queue_key=PROCESSING_QUEUE_KEY,
+            inflight_key=PROCESSING_INFLIGHT_KEY,
+            leases_key=PROCESSING_LEASES_KEY,
+            owners_key=PROCESSING_OWNERS_KEY,
+            job_id=job_id,
+            owner_id=owner_id,
+        )
 
     async def recover_expired_processing_leases(
         self,
@@ -475,40 +740,14 @@ class RedisJobQueue:
         limit: int = 50,
     ) -> list[str]:
         """Atomically requeue in-flight jobs whose worker leases have expired."""
-        ts = now_ts if now_ts is not None else time.time()
-        if hasattr(self._redis, "eval"):
-            with contextlib.suppress(NotImplementedError):
-                recovered = await cast(
-                    Awaitable[list[str]],
-                    self._redis.eval(
-                        _RECOVER_EXPIRED_LEASES_LUA,
-                        4,
-                        PROCESSING_QUEUE_KEY,
-                        PROCESSING_INFLIGHT_KEY,
-                        PROCESSING_LEASES_KEY,
-                        PROCESSING_OWNERS_KEY,
-                        f"{ts:.6f}",
-                        str(max(1, limit)),
-                    ),
-                )
-                return [str(j) for j in (recovered or [])]
-        expired = await cast(
-            Awaitable[list[str]],
-            self._redis.zrangebyscore(PROCESSING_LEASES_KEY, "-inf", ts, start=0, num=limit),
+        return await self._recover_queue_leases(
+            queue_key=PROCESSING_QUEUE_KEY,
+            inflight_key=PROCESSING_INFLIGHT_KEY,
+            leases_key=PROCESSING_LEASES_KEY,
+            owners_key=PROCESSING_OWNERS_KEY,
+            now_ts=now_ts,
+            limit=limit,
         )
-        recovered_ids: list[str] = []
-        for jid in expired:
-            jid_str = str(jid)
-            raw = await cast(
-                Awaitable[str | None], self._redis.hget(PROCESSING_INFLIGHT_KEY, jid_str)
-            )
-            await cast(Awaitable[int], self._redis.zrem(PROCESSING_LEASES_KEY, jid_str))
-            await cast(Awaitable[int], self._redis.hdel(PROCESSING_INFLIGHT_KEY, jid_str))
-            await cast(Awaitable[int], self._redis.hdel(PROCESSING_OWNERS_KEY, jid_str))
-            if raw:
-                await cast(Awaitable[int], self._redis.lpush(PROCESSING_QUEUE_KEY, raw))
-                recovered_ids.append(jid_str)
-        return recovered_ids
 
     async def mark_delivery_completed(self, job_id: str, *, ttl_seconds: int = 86_400) -> None:
         """Record idempotent delivery marker so crash-before-ACK skips duplicate send."""

@@ -27,6 +27,7 @@ from core.providers.webpage_fallback import close_shared_http_client, set_redire
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
+    ClaimedDiscoveryTask,
     DiscoveryTask,
     RedisJobQueue,
     is_request_stale,
@@ -301,18 +302,36 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
     semaphore = asyncio.Semaphore(max(1, max_concurrent_discoveries))
     in_flight: set[asyncio.Task[DiscoveryResult | None]] = set()
 
-    async def _run_bounded(queued_task: DiscoveryTask) -> DiscoveryResult | None:
+    async def _run_bounded(claimed: ClaimedDiscoveryTask) -> DiscoveryResult | None:
+        requeue_on_cancel = False
         async with semaphore:
-            return await process_discovery_task(
-                queued_task,
-                registry=registry,
-                job_repo=job_repo,
-                queue=queue,
-                worker_started_at=worker_started_at,
-                stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
-                discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
-                enable_discovery_cache=True,
-            )
+            try:
+                return await process_discovery_task(
+                    claimed.task,
+                    registry=registry,
+                    job_repo=job_repo,
+                    queue=queue,
+                    worker_started_at=worker_started_at,
+                    stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
+                    discovery_cache_ttl_seconds=settings.discovery_cache_ttl_seconds,
+                    enable_discovery_cache=True,
+                )
+            except asyncio.CancelledError:
+                requeue_on_cancel = True
+                raise
+            finally:
+                if requeue_on_cancel:
+                    with contextlib.suppress(Exception):
+                        await queue.requeue_claimed_discovery(
+                            claimed.task.job_id,
+                            owner_id=claimed.owner_id,
+                        )
+                else:
+                    with contextlib.suppress(Exception):
+                        await queue.ack_discovery(
+                            claimed.task.job_id,
+                            owner_id=claimed.owner_id,
+                        )
 
     def _on_done(done_task: asyncio.Task[DiscoveryResult | None]) -> None:
         in_flight.discard(done_task)
@@ -326,6 +345,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
 
     worker_started_at = await queue.record_runtime_startup("discovery")
     logger.info("discovery_worker_started", max_concurrent_discoveries=max_concurrent_discoveries)
+    last_recovery_at = 0.0
     try:
         while not stop_event.is_set():
             try:
@@ -337,13 +357,20 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
                         timeout=1.0,
                     )
                     continue
-                task = await queue.dequeue_discovery(timeout_seconds=5)
-                if task is not None and not stop_event.is_set():
-                    bg = asyncio.create_task(_run_bounded(task))
+                now_mono = time.monotonic()
+                if (now_mono - last_recovery_at) >= 15.0:
+                    await queue.recover_expired_discovery_leases()
+                    last_recovery_at = now_mono
+                claimed = await queue.claim_discovery(timeout_seconds=5)
+                if claimed is not None and not stop_event.is_set():
+                    bg = asyncio.create_task(_run_bounded(claimed))
                     in_flight.add(bg)
                     bg.add_done_callback(_on_done)
-                elif task is not None:
-                    await queue.enqueue_discovery(task)
+                elif claimed is not None:
+                    await queue.requeue_claimed_discovery(
+                        claimed.task.job_id,
+                        owner_id=claimed.owner_id,
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

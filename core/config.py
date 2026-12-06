@@ -96,6 +96,7 @@ class Settings(BaseSettings):
     job_temp_root: Path = Path("/var/lib/mediasaveo/jobs")
     enable_tmpfs_workspace: bool = True
     job_temp_ttl_seconds: int = Field(default=3600, ge=60)
+    terabox_retention_seconds: int = Field(default=3600, ge=60)
     discovery_cache_ttl_seconds: int = Field(default=900, ge=30, le=86_400)
     max_file_size_bytes: int = Field(default=2_097_152_000, ge=1_048_576)
     bot_api_max_bytes: int = Field(default=51_380_224, ge=1_048_576)

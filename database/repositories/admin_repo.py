@@ -323,22 +323,41 @@ class AdminRepository:
         approve: bool,
         admin_user_id: int,
     ) -> tuple[bool, Any]:
-        """Approve or reject a pending star withdrawal (refunding stars on reject)."""
+        """Atomically approve or reject a pending star withdrawal (refunding once on reject)."""
         from datetime import UTC, datetime
+
+        from sqlalchemy import update
 
         from database.models import StarWithdrawal, User
 
         async with self._session_factory() as session:
-            wd = await session.get(StarWithdrawal, withdrawal_id)
-            if wd is None or wd.status != "pending":
+            new_status = "approved" if approve else "rejected"
+            upd_wd = (
+                update(StarWithdrawal)
+                .where(StarWithdrawal.id == withdrawal_id, StarWithdrawal.status == "pending")
+                .values(
+                    status=new_status,
+                    reviewed_by_admin_id=admin_user_id,
+                    reviewed_at=datetime.now(UTC),
+                )
+            )
+            res = await session.execute(upd_wd)
+            if int(getattr(res, "rowcount", 0) or 0) == 0:
+                await session.rollback()
+                wd = await session.get(StarWithdrawal, withdrawal_id)
                 return False, wd
-            wd.status = "approved" if approve else "rejected"
-            wd.reviewed_by_admin_id = admin_user_id
-            wd.reviewed_at = datetime.now(UTC)
+
+            wd = await session.get(StarWithdrawal, withdrawal_id)
+            if wd is None:
+                await session.rollback()
+                return False, None
+
             if not approve:
-                user = await session.get(User, wd.user_id)
-                if user is not None:
-                    user.star_balance = int(user.star_balance or 0) + int(wd.amount_stars)
+                await session.execute(
+                    update(User)
+                    .where(User.telegram_user_id == wd.user_id)
+                    .values(star_balance=User.star_balance + int(wd.amount_stars))
+                )
             await session.commit()
             await session.refresh(wd)
             return True, wd

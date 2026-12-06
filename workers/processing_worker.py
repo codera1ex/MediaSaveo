@@ -1121,11 +1121,9 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                     return
 
         requeue_on_cancel = False
-        started_processing = False
         async with semaphore:
             hb_task = asyncio.create_task(_lease_heartbeat())
             try:
-                started_processing = True
                 await process_media_task(
                     claimed.task,
                     job_repo=job_repo,
@@ -1154,7 +1152,6 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                     await hb_task
                 if (
                     requeue_on_cancel
-                    and not started_processing
                     and not await queue.is_delivery_completed(claimed.task.job_id)
                 ):
                     with contextlib.suppress(Exception):

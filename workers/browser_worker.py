@@ -144,23 +144,49 @@ async def run_browser_worker(*, max_concurrent_contexts: int = 2) -> None:
 
     worker_started_at = await queue.record_runtime_startup("browser")
     logger.info("browser_worker_started", max_concurrent_contexts=max_concurrent_contexts)
+    last_recovery_at = 0.0
     try:
         while not stop_event.is_set():
             try:
                 await queue.record_worker_heartbeat("browser")
-                task = await queue.dequeue_browser_discovery(timeout_seconds=5)
-                if task is not None and not stop_event.is_set():
-                    await process_browser_discovery_task(
-                        task,
-                        adapter=adapter,
-                        job_repo=job_repo,
-                        queue=queue,
-                        semaphore=semaphore,
-                        worker_started_at=worker_started_at,
-                        stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
+                now_mono = time.monotonic()
+                if (now_mono - last_recovery_at) >= 15.0:
+                    await queue.recover_expired_browser_discovery_leases()
+                    last_recovery_at = now_mono
+                claimed = await queue.claim_browser_discovery(timeout_seconds=5)
+                if claimed is not None and not stop_event.is_set():
+                    requeue_on_cancel = False
+                    try:
+                        await process_browser_discovery_task(
+                            claimed.task,
+                            adapter=adapter,
+                            job_repo=job_repo,
+                            queue=queue,
+                            semaphore=semaphore,
+                            worker_started_at=worker_started_at,
+                            stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
+                        )
+                    except asyncio.CancelledError:
+                        requeue_on_cancel = True
+                        raise
+                    finally:
+                        if requeue_on_cancel:
+                            with contextlib.suppress(Exception):
+                                await queue.requeue_claimed_browser_discovery(
+                                    claimed.task.job_id,
+                                    owner_id=claimed.owner_id,
+                                )
+                        else:
+                            with contextlib.suppress(Exception):
+                                await queue.ack_browser_discovery(
+                                    claimed.task.job_id,
+                                    owner_id=claimed.owner_id,
+                                )
+                elif claimed is not None:
+                    await queue.requeue_claimed_browser_discovery(
+                        claimed.task.job_id,
+                        owner_id=claimed.owner_id,
                     )
-                elif task is not None:
-                    await queue.enqueue_browser_discovery(task)
             except asyncio.CancelledError:
                 raise
             except Exception:
