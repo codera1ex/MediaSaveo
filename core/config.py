@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     telegram_api_hash: SecretStr | None = None
     mtproto_session_name: str = "mediasaveo_mtproto"
     mtproto_dump_chat_id: int | None = None
+    mtproto_upload_concurrency: int = Field(default=6, ge=1, le=12)
 
     # Admin Control Center
     admin_user_ids: AdminIdList = Field(default_factory=list)

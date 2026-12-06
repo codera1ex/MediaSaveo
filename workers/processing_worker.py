@@ -965,6 +965,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
             api_hash=api_hash_val,
             bot_token=bot_token_val,
             session_name=settings.mtproto_session_name,
+            upload_concurrency=settings.mtproto_upload_concurrency,
         )
     elif settings.telegram_api_id is not None or api_hash_val is not None:
         logger.warning(

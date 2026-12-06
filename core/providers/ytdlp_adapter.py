@@ -1255,7 +1255,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                         )
                     written = 0
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
+                        async for chunk in resp.aiter_bytes(chunk_size=4_194_304):
                             written += len(chunk)
                             if written > request.max_file_size_bytes:
                                 dest_path.unlink(missing_ok=True)

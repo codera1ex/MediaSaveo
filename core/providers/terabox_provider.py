@@ -26,6 +26,11 @@ from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.logging import get_logger
 from core.processing.workspace import sanitize_filename
 from core.providers.base import BaseProviderAdapter, ProgressCallback
+from core.providers.range_downloader import (
+    RANGE_CHUNK_SIZE_BYTES,
+    RANGE_MIN_SIZE_BYTES,
+    download_ranges_to_file,
+)
 from core.providers.webpage_fallback import DEFAULT_BROWSER_USER_AGENT
 from core.security.ssrf import (
     SSRFError,
@@ -1618,10 +1623,29 @@ class TeraboxProvider(BaseProviderAdapter):
                         )
 
                     ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if (
+                        total_bytes is not None
+                        and total_bytes >= RANGE_MIN_SIZE_BYTES
+                        and resp.headers.get("accept-ranges", "").strip().lower() == "bytes"
+                        and "text/html" not in ctype
+                    ):
+                        req_hdrs = dict(stream_kwargs["headers"])
+                        await resp.aclose()
+                        if await download_ranges_to_file(
+                            client,
+                            current_url,
+                            dest_path,
+                            total_bytes=total_bytes,
+                            headers=req_hdrs,
+                            progress_cb=progress_cb,
+                            workspace_dir=workspace_dir,
+                        ):
+                            return dest_path
+
                     bytes_written = 0
                     first_chunk_checked = False
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
+                        async for chunk in resp.aiter_bytes(chunk_size=RANGE_CHUNK_SIZE_BYTES):
                             if not chunk:
                                 continue
                             if not first_chunk_checked:

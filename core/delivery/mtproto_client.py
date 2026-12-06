@@ -2,8 +2,11 @@
 
 import asyncio
 import contextlib
+import math
 import re
+import secrets
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
 from telethon import TelegramClient  # type: ignore[import-untyped]
@@ -16,9 +19,13 @@ from telethon.errors import (  # type: ignore[import-untyped]
     FloodWaitError,
     RPCError,
 )
+from telethon.tl.functions.upload import (  # type: ignore[import-untyped]
+    SaveBigFilePartRequest,
+)
 from telethon.tl.types import (  # type: ignore[import-untyped]
     DocumentAttributeAudio,
     DocumentAttributeVideo,
+    InputFileBig,
 )
 
 from core.contracts.media import OutputKind, ProcessedOutput
@@ -63,6 +70,10 @@ def validate_mtproto_credentials(
     return None
 
 
+_PARALLEL_MTPROTO_MIN_BYTES = 10 * 1024 * 1024  # 10 MB
+_MTPROTO_PART_BYTES = 512 * 1024  # 512 KB max Telethon part size
+
+
 class BotTokenMTProtoUploader:
     """Uploads files 50 MB - 2 GB strictly using Bot-Token MTProto auth (no userbot)."""
 
@@ -73,11 +84,13 @@ class BotTokenMTProtoUploader:
         api_hash: str,
         bot_token: str,
         session_name: str = "mediasaveo_mtproto",
+        upload_concurrency: int = 6,
     ) -> None:
         self._api_id = api_id
         self._api_hash = api_hash.strip()
         self._bot_token = bot_token.strip()
         self._session_name = session_name
+        self._upload_concurrency = max(1, min(12, upload_concurrency))
         self._client: TelegramClient | None = None
         self._last_message_ids: list[int] = []
 
@@ -146,6 +159,57 @@ class BotTokenMTProtoUploader:
             await self._client.disconnect()
             self._client = None
 
+    async def _upload_file_parallel(
+        self,
+        file_path: Path,
+        *,
+        file_size: int,
+        progress_cb: MTProtoProgressCallback | None = None,
+    ) -> InputFileBig | None:
+        """Upload 512 KB parts concurrently using SaveBigFilePartRequest."""
+        if (
+            self._client is None
+            or self._upload_concurrency <= 1
+            or file_size < _PARALLEL_MTPROTO_MIN_BYTES
+            or not isinstance(self._client, TelegramClient)
+        ):
+            return None
+
+        total_parts = math.ceil(file_size / _MTPROTO_PART_BYTES)
+        if total_parts <= 1:
+            return None
+
+        file_id = secrets.randbits(63)
+        sem = asyncio.Semaphore(self._upload_concurrency)
+        read_lock = asyncio.Lock()
+        sent_bytes = 0
+        client = self._client
+
+        def _read_part(part_idx: int) -> bytes:
+            with file_path.open("rb") as fh:
+                fh.seek(part_idx * _MTPROTO_PART_BYTES)
+                return fh.read(_MTPROTO_PART_BYTES)
+
+        async def _send_part(part_idx: int) -> None:
+            nonlocal sent_bytes
+            async with sem:
+                async with read_lock:
+                    data = _read_part(part_idx)
+                await client(
+                    SaveBigFilePartRequest(
+                        file_id=file_id,
+                        file_part=part_idx,
+                        file_total_parts=total_parts,
+                        bytes=data,
+                    )
+                )
+                sent_bytes += len(data)
+                if progress_cb is not None:
+                    await progress_cb(min(sent_bytes, file_size), file_size)
+
+        await asyncio.gather(*(_send_part(idx) for idx in range(total_parts)))
+        return InputFileBig(id=file_id, parts=total_parts, name=file_path.name)
+
     async def upload_media(
         self,
         *,
@@ -194,19 +258,33 @@ class BotTokenMTProtoUploader:
 
         self._last_message_ids.clear()
         cb = _progress if progress_cb is not None else None
+        raw_thumb = getattr(output, "thumbnail_path", None)
+        thumb_arg = (
+            str(raw_thumb)
+            if isinstance(raw_thumb, Path) and raw_thumb.exists()
+            else None
+        )
         try:
             file_handle: Any = str(output.file_path)
-            upload_fn = getattr(self._client, "upload_file", None)
-            if callable(upload_fn):
-                uploaded = await upload_fn(
-                    str(output.file_path),
-                    part_size_kb=512,
-                    file_size=output.file_size_bytes,
-                    file_name=output.file_path.name,
-                    progress_callback=cb,
-                )
-                if uploaded is not None:
-                    file_handle = uploaded
+            parallel_handle = await self._upload_file_parallel(
+                output.file_path,
+                file_size=output.file_size_bytes,
+                progress_cb=progress_cb,
+            )
+            if parallel_handle is not None:
+                file_handle = parallel_handle
+            else:
+                upload_fn = getattr(self._client, "upload_file", None)
+                if callable(upload_fn):
+                    uploaded = await upload_fn(
+                        str(output.file_path),
+                        part_size_kb=512,
+                        file_size=output.file_size_bytes,
+                        file_name=output.file_path.name,
+                        progress_callback=cb,
+                    )
+                    if uploaded is not None:
+                        file_handle = uploaded
 
             msg = await self._client.send_file(
                 entity=chat_id,
@@ -217,6 +295,7 @@ class BotTokenMTProtoUploader:
                 supports_streaming=supports_streaming,
                 voice_note=(output.output_kind == OutputKind.VOICE_OPUS),
                 attributes=attributes or None,
+                thumb=thumb_arg,
                 progress_callback=cb if file_handle == str(output.file_path) else None,
             )
         except FloodWaitError as exc:

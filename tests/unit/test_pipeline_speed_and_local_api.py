@@ -140,3 +140,110 @@ async def test_build_bot_from_settings_supports_local_bot_api() -> None:
         assert cloud_bot.session.api.is_local is False
     finally:
         await cloud_bot.session.close()
+
+
+@pytest.mark.asyncio
+async def test_range_downloader_parallel_chunks_and_200_fallback(tmp_path: Path) -> None:
+    import httpx
+
+    from core.providers.range_downloader import download_ranges_to_file
+
+    payload = b"ABCD" * (5 * 1024 * 1024)  # 20 MB (> 16 MB threshold)
+    range_calls: list[str] = []
+
+    def _handler_206(request: httpx.Request) -> httpx.Response:
+        rng = request.headers.get("Range", "")
+        range_calls.append(rng)
+        start_s, end_s = rng.replace("bytes=", "").split("-")
+        start, end = int(start_s), int(end_s)
+        return httpx.Response(
+            206,
+            content=payload[start : end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(payload)}"},
+        )
+
+    dest = tmp_path / "ranged.bin"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_206)) as client:
+        ok = await download_ranges_to_file(
+            client,
+            "https://cdn.example.com/big.mp4",
+            dest,
+            total_bytes=len(payload),
+            headers={},
+            concurrency=4,
+        )
+    assert ok is True
+    assert len(range_calls) == 5  # 20 MB / 4 MB chunks = 5 parallel range calls
+    assert dest.read_bytes() == payload
+
+    # Fallback when server returns 200 instead of 206
+    def _handler_200(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"full")
+
+    dest_fb = tmp_path / "fallback.bin"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler_200)) as client:
+        ok_fb = await download_ranges_to_file(
+            client,
+            "https://cdn.example.com/big.mp4",
+            dest_fb,
+            total_bytes=len(payload),
+            headers={},
+        )
+    assert ok_fb is False
+    assert not dest_fb.exists()
+
+
+@pytest.mark.asyncio
+async def test_mtproto_parallel_upload_uses_save_big_file_part_requests(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from telethon.tl.types import InputFileBig  # type: ignore[import-untyped]
+
+    from core.delivery.mtproto_client import BotTokenMTProtoUploader
+
+    big_file = tmp_path / "big_video.mp4"
+    big_file.write_bytes(b"\x01" * (11 * 1024 * 1024))  # 11 MB (> 10 MB parallel threshold)
+
+    class _FakeTelethonClient:
+        def __init__(self) -> None:
+            self.parts: list[int] = []
+
+        async def __call__(self, req: object) -> bool:
+            self.parts.append(int(getattr(req, "file_part", -1)))
+            return True
+
+    monkeypatch.setattr("core.delivery.mtproto_client.TelegramClient", _FakeTelethonClient)
+
+    uploader = BotTokenMTProtoUploader(
+        api_id=111111,
+        api_hash="a" * 32,
+        bot_token="123456:TOKEN",
+        upload_concurrency=6,
+    )
+    fake_client = _FakeTelethonClient()
+    uploader._client = fake_client  # type: ignore[assignment]
+
+    progress_events: list[tuple[int, int]] = []
+
+    async def _on_prog(sent: int, total: int) -> None:
+        progress_events.append((sent, total))
+
+    handle = await uploader._upload_file_parallel(
+        big_file,
+        file_size=big_file.stat().st_size,
+        progress_cb=_on_prog,
+    )
+    assert isinstance(handle, InputFileBig)
+    assert handle.parts == 22  # 11 MB / 512 KB = 22 parts
+    assert sorted(fake_client.parts) == list(range(22))
+    assert len(progress_events) == 22
+
+
+def test_format_wait_text_preserves_clean_style_with_optional_progress() -> None:
+    from bot.ui.progress import PLEASE_WAIT_TEXT, format_wait_text
+
+    assert format_wait_text() == PLEASE_WAIT_TEXT
+    assert format_wait_text(stage="Uploading", percent=45.0) == (
+        f"{PLEASE_WAIT_TEXT}\n<blockquote>Uploading · 45%</blockquote>"
+    )

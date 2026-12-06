@@ -16,6 +16,11 @@ from core.contracts.media import (
 )
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter, ProgressCallback
+from core.providers.range_downloader import (
+    RANGE_CHUNK_SIZE_BYTES,
+    RANGE_MIN_SIZE_BYTES,
+    download_ranges_to_file,
+)
 from core.providers.webpage_fallback import build_request_headers, get_shared_http_client
 from core.security.ssrf import (
     SSRFError,
@@ -231,9 +236,25 @@ class DirectMediaAdapter(BaseProviderAdapter):
                             ErrorCode.FILE_TOO_LARGE, "Remote media exceeds max size."
                         )
 
+                    if (
+                        total_bytes is not None
+                        and total_bytes >= RANGE_MIN_SIZE_BYTES
+                        and resp.headers.get("accept-ranges", "").strip().lower() == "bytes"
+                    ):
+                        await resp.aclose()
+                        if await download_ranges_to_file(
+                            client,
+                            current_url,
+                            dest_path,
+                            total_bytes=total_bytes,
+                            headers=headers,
+                            progress_cb=progress_cb,
+                        ):
+                            return
+
                     bytes_written = 0
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
+                        async for chunk in resp.aiter_bytes(chunk_size=RANGE_CHUNK_SIZE_BYTES):
                             bytes_written += len(chunk)
                             if bytes_written > request.max_file_size_bytes:
                                 raise MediaSaveoError(

@@ -23,9 +23,23 @@ class ProgressStage(StrEnum):
 PLEASE_WAIT_TEXT = "⏳ <b>Please wait...</b>"
 
 
-def format_wait_text() -> str:
-    """Return the calm, minimal active-processing wait message."""
-    return PLEASE_WAIT_TEXT
+def format_wait_text(
+    *,
+    stage: str | None = None,
+    percent: float | None = None,
+) -> str:
+    """Return the calm, minimal active-processing wait message (with optional stage/pct)."""
+    if not stage and percent is None:
+        return PLEASE_WAIT_TEXT
+    parts: list[str] = []
+    if stage:
+        parts.append(escape(stage))
+    if percent is not None:
+        clamped = max(0.0, min(100.0, float(percent)))
+        parts.append(f"{clamped:.0f}%")
+    if not parts:
+        return PLEASE_WAIT_TEXT
+    return f"{PLEASE_WAIT_TEXT}\n<blockquote>{' · '.join(parts)}</blockquote>"
 
 
 def render_progress_bar(percent: float | None, width: int = 10) -> str:

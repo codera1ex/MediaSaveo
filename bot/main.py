@@ -111,7 +111,7 @@ async def _progress_listener(
                         bot,
                         chat_id=event.chat_id,
                         message_id=event.message_id,
-                        min_interval_seconds=min_interval_seconds,
+                        min_interval_seconds=max(15.0, min_interval_seconds),
                         wait_on_retry_after=False,
                     )
                     updaters[event.job_id] = updater
@@ -119,7 +119,7 @@ async def _progress_listener(
                 mapped_stage = stage_map.get(event.stage, ProgressStage.DOWNLOADING)
                 await updater.update_rendered(
                     stage=mapped_stage,
-                    text=format_wait_text(),
+                    text=format_wait_text(stage=mapped_stage.value, percent=event.percent),
                     reply_markup=None,
                 )
         except asyncio.CancelledError:
