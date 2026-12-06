@@ -23,7 +23,7 @@ class ForceJoinService:
         channel_id: str | None,
         channel_url: str | None = None,
         redis_client: Redis | None = None,
-        cache_ttl_seconds: int = 30,
+        cache_ttl_seconds: int = 10,
     ) -> None:
         self._channel_id = channel_id.strip() if channel_id and channel_id.strip() else None
         self.channel_url = channel_url.strip() if channel_url and channel_url.strip() else None

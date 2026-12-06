@@ -1,5 +1,7 @@
 """Force-Join channel gate middleware with continuous re-lock on leave."""
 
+import contextlib
+import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -37,6 +39,39 @@ def _get_event_chat_type(event: TelegramObject) -> str | None:
     return None
 
 
+async def _record_pending_referral_from_start(
+    event: Message,
+    user_repo: Any,
+) -> None:
+    """Record pending referral attribution when a non-member hits /start <code>."""
+    if user_repo is None or event.from_user is None:
+        return
+    raw_text = (getattr(event, "text", None) or "").strip()
+    if not raw_text.lower().startswith("/start"):
+        return
+    parts = raw_text.split(maxsplit=1)
+    if len(parts) < 2:
+        return
+    payload = parts[1].strip()
+    if not payload or payload.startswith("dl_") or payload in {"join", "extract"}:
+        return
+    with contextlib.suppress(Exception):
+        upsert_fn = getattr(user_repo, "upsert_user", None)
+        if callable(upsert_fn):
+            res = upsert_fn(event.from_user.id, username=event.from_user.username)
+            if inspect.isawaitable(res):
+                await res
+        attr_fn = getattr(user_repo, "attribute_referral", None)
+        if callable(attr_fn):
+            res2 = attr_fn(
+                referred_user_id=event.from_user.id,
+                referral_code=payload,
+                verify_now=False,
+            )
+            if inspect.isawaitable(res2):
+                await res2
+
+
 class ForceJoinMiddleware(BaseMiddleware):
     """Outer middleware enforcing channel membership in DMs while bypassing groups."""
 
@@ -50,7 +85,7 @@ class ForceJoinMiddleware(BaseMiddleware):
         if force_join is None or not force_join.is_enabled:
             return await handler(event, data)
 
-        # Group/supergroup chats never enforce channel force-join.
+        # Group/supergroup chats never enforce DM channel force-join.
         if _get_event_chat_type(event) in _GROUP_CHAT_TYPES:
             return await handler(event, data)
 
@@ -63,12 +98,8 @@ class ForceJoinMiddleware(BaseMiddleware):
         if is_admin_user(user_id, admin_ids):
             return await handler(event, data)
 
-        # Keep /help accessible and allow the "I Joined" verification callback through.
-        if isinstance(event, Message):
-            text = (event.text or "").strip().lower()
-            if text.startswith("/help"):
-                return await handler(event, data)
-        elif isinstance(event, CallbackQuery) and event.data == "fj:verify":
+        # Allow the "I Joined — Verify" callback through so locked users can unlock.
+        if isinstance(event, CallbackQuery) and event.data == "fj:verify":
             return await handler(event, data)
 
         bot: Bot | None = data.get("bot")
@@ -77,6 +108,10 @@ class ForceJoinMiddleware(BaseMiddleware):
 
         if await force_join.check_membership(bot, user_id):
             return await handler(event, data)
+
+        # Preserve any /start <referral_code> as pending before locking the user.
+        if isinstance(event, Message):
+            await _record_pending_referral_from_start(event, data.get("user_repo"))
 
         # User is not a member (or left the channel): block and prompt to join.
         settings = data.get("settings")

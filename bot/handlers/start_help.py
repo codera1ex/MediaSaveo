@@ -13,6 +13,8 @@ from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, C
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, Message
 from redis.asyncio import Redis
 
+from bot.handlers.inline import consume_inline_url_token
+from bot.handlers.urls import _process_url_intake
 from bot.keyboards.common import (
     build_help_keyboard,
     build_limits_keyboard,
@@ -21,6 +23,7 @@ from bot.keyboards.common import (
     build_status_keyboard,
 )
 from bot.middlewares.auth_admin import is_admin_user
+from bot.services.callback_store import CallbackStore
 from bot.services.force_join import ForceJoinService
 from bot.services.job_facade import BotJobService
 from bot.services.telegram_retry import send_with_flood_guard
@@ -204,13 +207,17 @@ async def handle_start(
     settings: Settings | None = None,
     redis_client: Redis | None = None,
     force_join_service: ForceJoinService | None = None,
+    job_service: BotJobService | None = None,
+    callback_store: CallbackStore | None = None,
+    bot_started_at: float | None = None,
 ) -> None:
-    """Greet user, register profile, attribute referral deep links, and send banner."""
+    """Greet user, handle inline/referral deep links, and send welcome banner."""
     first_name: str | None = None
     is_group = str(getattr(message.chat, "type", "")).lower() in _GROUP_CHAT_TYPES
     bot = getattr(message, "bot", None)
     ref_status: str | None = None
     verified_referrer_id: int | None = None
+    start_payload = _extract_start_payload(getattr(message, "text", None))
 
     if message.from_user is not None:
         first_name = message.from_user.first_name
@@ -219,38 +226,62 @@ async def handle_start(
                 message.from_user.id,
                 username=message.from_user.username,
             )
-            ref_code = _extract_start_payload(getattr(message, "text", None))
-            if ref_code and not is_group:
-                verify_now = True
-                if force_join_service is not None and force_join_service.is_enabled:
-                    verify_now = (
-                        await force_join_service.check_membership(bot, message.from_user.id)
-                        if bot is not None
-                        else False
-                    )
-                with contextlib.suppress(Exception):
-                    ok, status = await _try_attribute_referral(
-                        user_repo=user_repo,
-                        referred_user_id=message.from_user.id,
-                        referral_code=ref_code,
-                        verify_now=verify_now,
-                    )
-                    if ok:
-                        ref_status = status
-                        if status == "attributed":
-                            stats_fn = getattr(user_repo, "get_referral_stats", None)
-                            if callable(stats_fn):
-                                st_res = stats_fn(message.from_user.id)
-                                st = await st_res if inspect.isawaitable(st_res) else st_res
-                                if isinstance(st, dict):
-                                    raw_rid = st.get("referred_by_user_id")
-                                    if isinstance(raw_rid, int):
-                                        verified_referrer_id = raw_rid
+
+    if start_payload and start_payload.startswith("dl_") and not is_group:
+        inline_url = await consume_inline_url_token(start_payload[3:], redis_client)
+        if inline_url:
+            await _process_url_intake(
+                message,
+                raw_text=inline_url,
+                prefer_audio=False,
+                job_service=job_service,
+                callback_store=callback_store,
+                redis_client=redis_client,
+                bot_started_at=bot_started_at,
+                settings=settings,
+            )
+            return
+
+    if (
+        message.from_user is not None
+        and user_repo is not None
+        and start_payload
+        and not is_group
+        and start_payload not in {"join", "extract"}
+        and not start_payload.startswith("dl_")
+    ):
+        verify_now = True
+        if force_join_service is not None and force_join_service.is_enabled:
+            verify_now = (
+                await force_join_service.check_membership(bot, message.from_user.id)
+                if bot is not None
+                else False
+            )
+        with contextlib.suppress(Exception):
+            ok, status = await _try_attribute_referral(
+                user_repo=user_repo,
+                referred_user_id=message.from_user.id,
+                referral_code=start_payload,
+                verify_now=verify_now,
+            )
+            if ok:
+                ref_status = status
+                if status == "attributed":
+                    stats_fn = getattr(user_repo, "get_referral_stats", None)
+                    if callable(stats_fn):
+                        st_res = stats_fn(message.from_user.id)
+                        st = await st_res if inspect.isawaitable(st_res) else st_res
+                        if isinstance(st, dict):
+                            raw_rid = st.get("referred_by_user_id")
+                            if isinstance(raw_rid, int):
+                                verified_referrer_id = raw_rid
 
     if not is_group:
         welcome_sticker = getattr(settings, "sticker_welcome_id", None) if settings else None
         await send_optional_sticker(bot, chat_id=message.chat.id, sticker_id=welcome_sticker)
 
+    bot_username = await _resolve_bot_username(bot)
+    start_kb = build_start_keyboard(bot_username)
     caption = build_start_message(first_name)
     if ref_status == "attributed" and len(caption) + 72 <= 1024:
         caption = (
@@ -275,7 +306,7 @@ async def handle_start(
             _send_welcome_card(
                 chat_id=message.chat.id,
                 caption=caption,
-                reply_markup=build_start_keyboard(),
+                reply_markup=start_kb,
                 message=message,
                 bot=bot,
                 settings=settings,
@@ -295,7 +326,7 @@ async def handle_start(
         await _send_welcome_card(
             chat_id=message.chat.id,
             caption=caption,
-            reply_markup=build_start_keyboard(),
+            reply_markup=start_kb,
             message=message,
             bot=bot,
             settings=settings,
@@ -540,10 +571,11 @@ async def handle_force_join_verify(
 
     if isinstance(callback.message, Message):
         first_name = callback.from_user.first_name
+        bot_username = await _resolve_bot_username(callback.bot)
         await safe_edit_message(
             callback.message,
             f"{build_start_message(first_name)}{referral_verified_msg}",
-            reply_markup=build_start_keyboard(),
+            reply_markup=build_start_keyboard(bot_username),
             as_kwarg=True,
         )
     with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
@@ -589,7 +621,8 @@ async def handle_menu_callback(
     elif action == "menu:start":
         first_name = callback.from_user.first_name if callback.from_user else None
         text = build_start_message(first_name)
-        markup = build_start_keyboard()
+        bot_username = await _resolve_bot_username(callback.bot)
+        markup = build_start_keyboard(bot_username)
     else:
         with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
             await callback.answer("Unknown menu action.", show_alert=False)

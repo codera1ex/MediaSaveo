@@ -5,20 +5,30 @@ from urllib.parse import quote
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 
-def build_start_keyboard() -> InlineKeyboardMarkup:
+def build_start_keyboard(bot_username: str | None = None) -> InlineKeyboardMarkup:
     """Build the clean symmetrical /start navigation keyboard."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="Command Guide", callback_data="menu:help"),
-                InlineKeyboardButton(text="Limits & Rules", callback_data="menu:limits"),
-            ],
-            [
-                InlineKeyboardButton(text="Active Status", callback_data="menu:status"),
-                InlineKeyboardButton(text="Invite & Earn", callback_data="menu:referral"),
-            ],
-        ]
-    )
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(text="Command Guide", callback_data="menu:help"),
+            InlineKeyboardButton(text="Limits & Rules", callback_data="menu:limits"),
+        ],
+        [
+            InlineKeyboardButton(text="Active Status", callback_data="menu:status"),
+            InlineKeyboardButton(text="Invite & Earn ⭐", callback_data="menu:referral"),
+        ],
+    ]
+    if bot_username:
+        cleaned = bot_username.strip().lstrip("@")
+        if cleaned:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="Add to Group",
+                        url=f"https://t.me/{cleaned}?startgroup=true",
+                    )
+                ]
+            )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_help_keyboard() -> InlineKeyboardMarkup:

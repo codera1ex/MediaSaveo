@@ -124,8 +124,12 @@ def build_multi_item_page_card(
 
 
 def build_error_card(user_message: str) -> str:
-    """Build a clean, user-safe HTML error card."""
-    return f"⚠️ <b>Unable to Process</b>\n\n<blockquote>{escape(user_message)}</blockquote>"
+    """Build a clean, user-safe HTML error card with support contact."""
+    return (
+        f"⚠️ <b>Unable to Process</b>\n\n"
+        f"<blockquote>{escape(user_message)}</blockquote>\n"
+        "💬 Need help? Contact @halocaine"
+    )
 
 
 def build_status_card(jobs: list[JobStatusSnapshot]) -> str:

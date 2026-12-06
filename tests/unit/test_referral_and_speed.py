@@ -336,3 +336,97 @@ def test_alembic_single_head_includes_referral_migration() -> None:
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
     assert heads == ["20261206_0003"]
+
+
+def test_error_card_includes_halocaine_and_start_keyboard_has_add_to_group() -> None:
+    from bot.keyboards.common import build_start_keyboard
+    from bot.ui.messages import build_error_card
+
+    err = build_error_card("Video unavailable")
+    assert "@halocaine" in err
+    assert "Video unavailable" in err
+
+    kb = build_start_keyboard("mediasaveo_test_bot")
+    urls = [btn.url for row in kb.inline_keyboard for btn in row if btn.url]
+    assert "https://t.me/mediasaveo_test_bot?startgroup=true" in urls
+
+
+@pytest.mark.asyncio
+async def test_inline_query_deep_link_consumed_by_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bot.handlers.inline import handle_inline_query
+
+    bot = MagicMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(username="mediasaveo_test_bot"))
+
+    iq = MagicMock()
+    iq.query = "https://example.com/clip.mp4"
+    iq.bot = bot
+    iq.answer = AsyncMock()
+
+    await handle_inline_query(iq, media_cache=None, compat_registry=None)
+    results = iq.answer.call_args.kwargs["results"]
+    deep_link = results[0].reply_markup.inline_keyboard[0][0].url
+    assert deep_link is not None
+    assert "?start=dl_" in deep_link
+    token_payload = deep_link.split("?start=", 1)[1]
+
+    captured: list[str] = []
+
+    async def _fake_intake(message: Message, **kwargs: object) -> None:
+        _ = message
+        captured.append(str(kwargs.get("raw_text")))
+
+    monkeypatch.setattr("bot.handlers.start_help._process_url_intake", _fake_intake)
+
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=919, first_name="Eve", username="eve")
+    msg.chat = SimpleNamespace(id=919, type="private")
+    msg.text = f"/start {token_payload}"
+    msg.bot = bot
+
+    await handle_start(msg, user_repo=None)
+    assert captured == ["https://example.com/clip.mp4"]
+
+
+@pytest.mark.asyncio
+async def test_force_join_middleware_records_pending_referral_before_locking() -> None:
+    from bot.middlewares.force_join import ForceJoinMiddleware
+    from bot.services.force_join import ForceJoinService
+
+    fj = ForceJoinService(channel_id="-100777", channel_url="https://t.me/testch")
+    mw = ForceJoinMiddleware()
+    handler = AsyncMock()
+
+    bot = MagicMock()
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="left"))
+
+    user_repo = MagicMock()
+    user_repo.upsert_user = AsyncMock()
+    user_repo.attribute_referral = AsyncMock(return_value=(True, "pending"))
+
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=505, first_name="Kai", username="kai")
+    msg.chat = SimpleNamespace(id=505, type="private")
+    msg.text = "/start ref_999"
+    msg.answer = AsyncMock()
+
+    res = await mw(
+        handler,
+        msg,
+        {
+            "force_join_service": fj,
+            "bot": bot,
+            "admin_user_ids": [],
+            "user_repo": user_repo,
+        },
+    )
+    assert res is None
+    handler.assert_not_awaited()
+    user_repo.attribute_referral.assert_awaited_once_with(
+        referred_user_id=505,
+        referral_code="ref_999",
+        verify_now=False,
+    )
+    assert "Channel Membership Required" in msg.answer.call_args.args[0]
