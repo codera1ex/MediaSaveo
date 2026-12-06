@@ -3,6 +3,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     AliasChoices,
@@ -42,6 +43,7 @@ class Settings(BaseSettings):
     )
 
     # Telegram Bot & Bot-Token MTProto (ADR-001: strictly bot-token auth)
+    app_env: Literal["development", "staging", "production"] = "development"
     bot_token: SecretStr = Field(..., description="Telegram Bot API token from @BotFather")
     bot_mode: Literal["polling", "webhook"] = "polling"
     telegram_api_base_url: str | None = None
@@ -76,7 +78,7 @@ class Settings(BaseSettings):
     bot_dp_path: Path | None = None
     bot_dp_url: str | None = None
 
-    # PostgreSQL & Redis
+    # PostgreSQL & Redis (development-only local defaults; rejected when APP_ENV=production/staging)
     database_url: str = "postgresql+asyncpg://mediasaveo:change_me@localhost:5432/mediasaveo"
     db_pool_size: int = Field(default=5, ge=1, le=200)
     db_max_overflow: int = Field(default=10, ge=0, le=200)
@@ -197,6 +199,24 @@ class Settings(BaseSettings):
                 return None
             return str(Path(cleaned).expanduser()) if cleaned.startswith("~") else cleaned
         return value
+
+    @model_validator(mode="after")
+    def _validate_production_credentials(self) -> "Settings":
+        if self.app_env not in {"staging", "production"}:
+            return self
+        weak_markers = ("change_me", "changeme", "default_password")
+        for key_name, raw_url in (
+            ("DATABASE_URL", self.database_url),
+            ("REDIS_URL", self.redis_url),
+        ):
+            parsed = urlsplit(raw_url)
+            pw = (parsed.password or "").strip().lower()
+            if not pw or any(marker in pw for marker in weak_markers):
+                raise ValueError(
+                    f"{key_name} must be configured with non-placeholder credentials when "
+                    f"APP_ENV={self.app_env}."
+                )
+        return self
 
     @model_validator(mode="after")
     def _validate_webhook_secret(self) -> "Settings":

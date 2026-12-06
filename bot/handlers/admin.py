@@ -1241,6 +1241,31 @@ async def handle_admin_callback(
 
     if action.startswith("bc_no:"):
         tok = action.split(":", 1)[1]
+        draft_owner: int | None = None
+        draft_text: str | None = None
+        if redis_client is not None:
+            raw_draft = await redis_client.get(f"adm:bc:{tok}")
+            if isinstance(raw_draft, str) and ":" in raw_draft:
+                owner_str, maybe_text = raw_draft.split(":", 1)
+                with contextlib.suppress(ValueError):
+                    draft_owner = int(owner_str)
+                    draft_text = maybe_text
+        else:
+            item = _PENDING_BROADCASTS.get(tok)
+            if item is not None:
+                draft_owner, draft_text = item
+
+        if draft_text is None or draft_owner is None:
+            with contextlib.suppress(TelegramBadRequest):
+                await callback.answer("Broadcast draft expired or unavailable.", show_alert=True)
+            return
+        if draft_owner != uid:
+            with contextlib.suppress(TelegramBadRequest):
+                await callback.answer(
+                    "Only the draft owner can cancel this broadcast.", show_alert=True
+                )
+            return
+
         if redis_client is not None:
             await redis_client.delete(f"adm:bc:{tok}")
         else:
@@ -1268,23 +1293,35 @@ async def handle_admin_callback(
 
     if action.startswith(("bc_ok:", "bc_groups:", "bc_all:")):
         mode, tok = action.split(":", 1)
-        draft_owner: int | None = None
-        draft_text: str | None = None
+        draft_owner = None
+        draft_text = None
         if redis_client is not None:
             raw_draft = await redis_client.get(f"adm:bc:{tok}")
-            if raw_draft and ":" in raw_draft:
-                owner_str, draft_text = raw_draft.split(":", 1)
-                draft_owner = int(owner_str)
-            await redis_client.delete(f"adm:bc:{tok}")
+            if isinstance(raw_draft, str) and ":" in raw_draft:
+                owner_str, maybe_text = raw_draft.split(":", 1)
+                with contextlib.suppress(ValueError):
+                    draft_owner = int(owner_str)
+                    draft_text = maybe_text
         else:
-            item = _PENDING_BROADCASTS.pop(tok, None)
+            item = _PENDING_BROADCASTS.get(tok)
             if item is not None:
                 draft_owner, draft_text = item
 
-        if draft_text is None or draft_owner != uid:
+        if draft_text is None or draft_owner is None:
             with contextlib.suppress(TelegramBadRequest):
-                await callback.answer("Broadcast draft expired or unauthorized.", show_alert=True)
+                await callback.answer("Broadcast draft expired or unavailable.", show_alert=True)
             return
+        if draft_owner != uid:
+            with contextlib.suppress(TelegramBadRequest):
+                await callback.answer(
+                    "Only the draft owner can execute this broadcast.", show_alert=True
+                )
+            return
+
+        if redis_client is not None:
+            await redis_client.delete(f"adm:bc:{tok}")
+        else:
+            _PENDING_BROADCASTS.pop(tok, None)
 
         bot = callback.bot
         if bot is None:
