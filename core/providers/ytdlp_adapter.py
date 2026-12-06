@@ -462,16 +462,25 @@ def _format_po_token_args(raw_token: str | None) -> list[str]:
     return [_format_po_token_arg(part) for part in re.split(r"[\s,;]+", cleaned) if part.strip()]
 
 
+_YOUTUBE_BOT_CHECK_CLIENT_PROFILES: tuple[list[str], ...] = (
+    ["android_vr", "tv"],
+    ["mweb", "web_safari"],
+    ["tv_embedded"],
+    ["android"],
+)
+
+
 def _build_youtube_client_fallback_opts(
     base_opts: dict[str, Any],
     *,
+    player_clients: list[str] | None = None,
     drop_cookies: bool = False,
 ) -> dict[str, Any]:
     """Build YouTube fallback options trying alternate player clients cleanly."""
     fallback_opts = dict(base_opts)
     existing_args = dict(fallback_opts.get("extractor_args") or {})
     yt_args = dict(existing_args.get("youtube") or {})
-    yt_args["player_client"] = ["android_vr", "tv"]
+    yt_args["player_client"] = list(player_clients or ["android_vr", "tv"])
     existing_args["youtube"] = yt_args
     fallback_opts["extractor_args"] = existing_args
     if drop_cookies:
@@ -999,27 +1008,39 @@ class YtDlpAdapter(BaseProviderAdapter):
                         "persists."
                     ),
                 )
-                fb_logger = _YtdlpCallLogger()
-                yt_fallback_opts = _build_youtube_client_fallback_opts(
-                    opts,
-                    drop_cookies=diagnostics.cookies_rotated,
+                profiles = (
+                    _YOUTUBE_BOT_CHECK_CLIENT_PROFILES
+                    if not cookies_active
+                    else (["android_vr", "tv"],)
                 )
-                yt_fallback_opts["logger"] = fb_logger
-                try:
-                    info = await asyncio.wait_for(
-                        asyncio.to_thread(self._extract_info_sync, target_url, yt_fallback_opts),
-                        timeout=self._discover_timeout,
+                for client_profile in profiles:
+                    fb_logger = _YtdlpCallLogger()
+                    yt_fallback_opts = _build_youtube_client_fallback_opts(
+                        opts,
+                        player_clients=client_profile,
+                        drop_cookies=diagnostics.cookies_rotated or not cookies_active,
                     )
-                except TimeoutError as yt_to_exc:
-                    raise MediaSaveoError(
-                        ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
-                    ) from yt_to_exc
-                except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
-                    diagnostics = analyze_ytdlp_diagnostics(
-                        [*ydl_logger.warnings, *fb_logger.warnings],
-                        [*ydl_logger.errors, *fb_logger.errors, str(yt_exc)],
-                    )
-                    exc = yt_exc
+                    yt_fallback_opts["logger"] = fb_logger
+                    try:
+                        info = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self._extract_info_sync, target_url, yt_fallback_opts
+                            ),
+                            timeout=self._discover_timeout,
+                        )
+                        break
+                    except TimeoutError as yt_to_exc:
+                        raise MediaSaveoError(
+                            ErrorCode.JOB_TIMEOUT, "Metadata discovery timed out."
+                        ) from yt_to_exc
+                    except (yt_dlp.utils.DownloadError, yt_dlp.utils.YoutubeDLError) as yt_exc:
+                        diagnostics = analyze_ytdlp_diagnostics(
+                            [*ydl_logger.warnings, *fb_logger.warnings],
+                            [*ydl_logger.errors, *fb_logger.errors, str(yt_exc)],
+                        )
+                        exc = yt_exc
+                        if not is_youtube_bot_check_error(yt_exc):
+                            break
             elif is_yt and (
                 diagnostics.has_extraction_issue or _is_format_unavailable_retryable(exc)
             ):
@@ -1670,7 +1691,40 @@ class YtDlpAdapter(BaseProviderAdapter):
             try:
                 downloaded_path = await _execute_attempt(_build_retry_opts())
             except (TimeoutError, yt_dlp.utils.DownloadError) as retry_exc:
-                if not is_transient_range_or_conn_error(retry_exc):
+                if is_yt_source and is_youtube_bot_check_error(retry_exc):
+                    downloaded_path_fb: Path | None = None
+                    last_yt_exc: Exception = retry_exc
+                    dl_profiles = (
+                        _YOUTUBE_BOT_CHECK_CLIENT_PROFILES
+                        if not cookies_active
+                        else (["android_vr", "tv"],)
+                    )
+                    for client_profile in dl_profiles:
+                        _clean_partial_files(workspace_dir)
+                        fb_dl_opts = _build_youtube_client_fallback_opts(
+                            _build_retry_opts(),
+                            player_clients=client_profile,
+                            drop_cookies=not cookies_active,
+                        )
+                        try:
+                            downloaded_path_fb = await _execute_attempt(fb_dl_opts)
+                            break
+                        except TimeoutError as fb_to_exc:
+                            raise MediaSaveoError(
+                                ErrorCode.JOB_TIMEOUT, "Media download timed out."
+                            ) from fb_to_exc
+                        except yt_dlp.utils.DownloadError as fb_dl_exc:
+                            last_yt_exc = fb_dl_exc
+                            if not is_youtube_bot_check_error(fb_dl_exc):
+                                break
+                    if downloaded_path_fb is None:
+                        raise _classify_ytdlp_error(
+                            last_yt_exc,
+                            cookies_configured=cookies_active,
+                            cookies_status=cookies_status,
+                        ) from last_yt_exc
+                    downloaded_path = downloaded_path_fb
+                elif not is_transient_range_or_conn_error(retry_exc):
                     if isinstance(retry_exc, TimeoutError):
                         raise MediaSaveoError(
                             ErrorCode.JOB_TIMEOUT, "Media download timed out."
@@ -1680,36 +1734,36 @@ class YtDlpAdapter(BaseProviderAdapter):
                         cookies_configured=cookies_active,
                         cookies_status=cookies_status,
                     ) from retry_exc
-
-                retry_err_lower = str(retry_exc).lower()
-                logger.warning(
-                    "ytdlp_hls_ffmpeg_fallback",
-                    job_id=request.job_id,
-                    error=str(retry_exc),
-                )
-                _clean_partial_files(workspace_dir)
-                try:
-                    downloaded_path = await _execute_attempt(
-                        _build_retry_opts(hls_ffmpeg=True, err_lower=retry_err_lower)
+                else:
+                    retry_err_lower = str(retry_exc).lower()
+                    logger.warning(
+                        "ytdlp_hls_ffmpeg_fallback",
+                        job_id=request.job_id,
+                        error=str(retry_exc),
                     )
-                except TimeoutError as hls_exc:
-                    raise MediaSaveoError(
-                        ErrorCode.JOB_TIMEOUT, "Media download timed out."
-                    ) from hls_exc
-                except yt_dlp.utils.DownloadError as hls_exc:
-                    direct_recovered = await self._try_download_from_extracted_info(
-                        download_url=download_url,
-                        request=request,
-                        workspace_dir=workspace_dir,
-                        progress_cb=progress_cb,
-                    )
-                    if direct_recovered is None:
-                        raise _classify_ytdlp_error(
-                            hls_exc,
-                            cookies_configured=cookies_active,
-                            cookies_status=cookies_status,
+                    _clean_partial_files(workspace_dir)
+                    try:
+                        downloaded_path = await _execute_attempt(
+                            _build_retry_opts(hls_ffmpeg=True, err_lower=retry_err_lower)
+                        )
+                    except TimeoutError as hls_exc:
+                        raise MediaSaveoError(
+                            ErrorCode.JOB_TIMEOUT, "Media download timed out."
                         ) from hls_exc
-                    downloaded_path = direct_recovered
+                    except yt_dlp.utils.DownloadError as hls_exc:
+                        direct_recovered = await self._try_download_from_extracted_info(
+                            download_url=download_url,
+                            request=request,
+                            workspace_dir=workspace_dir,
+                            progress_cb=progress_cb,
+                        )
+                        if direct_recovered is None:
+                            raise _classify_ytdlp_error(
+                                hls_exc,
+                                cookies_configured=cookies_active,
+                                cookies_status=cookies_status,
+                            ) from hls_exc
+                        downloaded_path = direct_recovered
 
         if downloaded_path.stat().st_size > request.max_file_size_bytes:
             raise MediaSaveoError(

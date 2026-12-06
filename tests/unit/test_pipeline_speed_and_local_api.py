@@ -247,3 +247,63 @@ def test_format_wait_text_preserves_clean_style_with_optional_progress() -> None
     assert format_wait_text(stage="Uploading", percent=45.0) == (
         f"{PLEASE_WAIT_TEXT}\n<blockquote>Uploading · 45%</blockquote>"
     )
+
+
+@pytest.mark.asyncio
+async def test_ytdlp_youtube_bot_check_retries_multi_client_profiles_with_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yt_dlp  # type: ignore[import-untyped]
+
+    from core.errors.taxonomy import ErrorCode, MediaSaveoError
+
+    monkeypatch.setattr("core.providers.ytdlp_adapter.validate_url", AsyncMock())
+
+    tried_clients: list[list[str] | None] = []
+    seen_proxies: list[str | None] = []
+
+    def _fake_extract(self: YtDlpAdapter, url: str, opts: dict[str, object]) -> dict[str, object]:
+        _ = url
+        ext_args = opts.get("extractor_args")
+        yt_args = ext_args.get("youtube") if isinstance(ext_args, dict) else None
+        clients = yt_args.get("player_client") if isinstance(yt_args, dict) else None
+        tried_clients.append(clients)
+        seen_proxies.append(opts.get("proxy") if isinstance(opts.get("proxy"), str) else None)
+        if clients != ["mweb", "web_safari"]:
+            raise yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot")
+        return {
+            "title": "Sample YT",
+            "duration": 42,
+            "formats": [
+                {
+                    "format_id": "18",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a.40.2",
+                    "height": 360,
+                    "url": "https://rr1---sn.googlevideo.com/videoplayback",
+                }
+            ],
+        }
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", _fake_extract)
+
+    adapter = YtDlpAdapter(operator_youtube_proxy_url="socks5://127.0.0.1:40000")
+    res = await adapter.discover("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert res.items[0].title == "Sample YT"
+    assert tried_clients == [None, ["android_vr", "tv"], ["mweb", "web_safari"]]
+    assert all(p == "socks5://127.0.0.1:40000" for p in seen_proxies)
+
+    # When all profiles fail with bot verification, raises ACCESS_RESTRICTED
+    def _always_bot_check(
+        self: YtDlpAdapter,
+        url: str,
+        opts: dict[str, object],
+    ) -> dict[str, object]:
+        _ = (self, url, opts)
+        raise yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot")
+
+    monkeypatch.setattr(YtDlpAdapter, "_extract_info_sync", _always_bot_check)
+    with pytest.raises(MediaSaveoError) as exc_info:
+        await adapter.discover("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert exc_info.value.code == ErrorCode.ACCESS_RESTRICTED
