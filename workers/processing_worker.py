@@ -947,6 +947,17 @@ async def process_media_task(
             )
         )
         await _emit("Failed", detail=exc.user_message, completed=True)
+    except asyncio.CancelledError:
+        logger.warning("processing_worker_task_cancelled_on_shutdown", job_id=task.job_id)
+        with contextlib.suppress(Exception):
+            await _emit(
+                "Cancelled",
+                detail=(
+                    "Processing was interrupted by server restart. Please send the link again."
+                ),
+                completed=True,
+            )
+        raise
     except Exception:
         logger.exception("processing_worker_unhandled_error", job_id=task.job_id)
         safe_msg = get_user_safe_message(ErrorCode.PROCESSING_FAILED)
@@ -1110,9 +1121,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                     return
 
         requeue_on_cancel = False
+        started_processing = False
         async with semaphore:
             hb_task = asyncio.create_task(_lease_heartbeat())
             try:
+                started_processing = True
                 await process_media_task(
                     claimed.task,
                     job_repo=job_repo,
@@ -1139,7 +1152,11 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 hb_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await hb_task
-                if requeue_on_cancel and not await queue.is_delivery_completed(claimed.task.job_id):
+                if (
+                    requeue_on_cancel
+                    and not started_processing
+                    and not await queue.is_delivery_completed(claimed.task.job_id)
+                ):
                     with contextlib.suppress(Exception):
                         await queue.requeue_claimed_processing(
                             claimed.task.job_id,
@@ -1169,6 +1186,13 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
         while not stop_event.is_set():
             try:
                 await queue.record_worker_heartbeat("processing")
+                if len(in_flight) >= max(1, max_concurrent_jobs):
+                    await asyncio.wait(
+                        list(in_flight),
+                        return_when=asyncio.FIRST_COMPLETED,
+                        timeout=1.0,
+                    )
+                    continue
                 now_mono = time.monotonic()
                 if (now_mono - last_recovery_at) >= 15.0:
                     recovered = await queue.recover_expired_processing_leases()

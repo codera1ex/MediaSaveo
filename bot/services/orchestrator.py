@@ -647,14 +647,24 @@ class OrchestratorJobService:
         )
         return job_id
 
+    async def _list_redis_active_ids(self, user_id: int) -> list[str]:
+        fn = getattr(self._queue, "list_active_user_jobs", None)
+        if not callable(fn):
+            return []
+        res = fn(user_id=user_id)
+        if inspect.isawaitable(res):
+            return [str(j) for j in await res]
+        return [str(j) for j in res]
+
     async def cancel_job(self, *, user_id: int, job_id: str) -> bool:
         job = await self._job_repo.get_owned_job(job_id=UUID(job_id), user_id=user_id)
-        if job is None:
+        redis_active = await self._list_redis_active_ids(user_id)
+        if job is None and job_id not in redis_active:
             return False
         await self._queue.request_cancel(job_id)
         await self._purge_job_records(
             job_id=job_id,
-            url_hash=getattr(job, "url_hash", None),
+            url_hash=getattr(job, "url_hash", None) if job is not None else None,
             keep_cancel_flag=True,
         )
         await self._queue.release_user_slot(user_id=user_id, job_id=job_id)
@@ -662,8 +672,10 @@ class OrchestratorJobService:
 
     async def cancel_all_user_jobs(self, *, user_id: int) -> int:
         active = await self._job_repo.list_active_user_jobs(user_id=user_id)
+        seen_ids: set[str] = set()
         for job in active:
             jid = str(job.id)
+            seen_ids.add(jid)
             await self._queue.request_cancel(jid)
             await self._purge_job_records(
                 job_id=jid,
@@ -671,15 +683,39 @@ class OrchestratorJobService:
                 keep_cancel_flag=True,
             )
             await self._queue.release_user_slot(user_id=user_id, job_id=jid)
-        return len(active)
+
+        for jid in await self._list_redis_active_ids(user_id):
+            if jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            await self._queue.request_cancel(jid)
+            await self._purge_job_records(job_id=jid, keep_cancel_flag=True)
+            await self._queue.release_user_slot(user_id=user_id, job_id=jid)
+        return len(seen_ids)
 
     async def list_user_jobs(self, *, user_id: int) -> list[JobStatusSnapshot]:
         active = await self._job_repo.list_active_user_jobs(user_id=user_id)
-        return [
-            JobStatusSnapshot(
-                job_id=str(job.id),
-                title=job.normalized_url,
-                stage=job.status.title(),
+        snapshots: list[JobStatusSnapshot] = []
+        seen_ids: set[str] = set()
+        for job in active:
+            jid = str(job.id)
+            seen_ids.add(jid)
+            snapshots.append(
+                JobStatusSnapshot(
+                    job_id=jid,
+                    title=job.normalized_url,
+                    stage=job.status.title(),
+                )
             )
-            for job in active
-        ]
+        for jid in await self._list_redis_active_ids(user_id):
+            if jid in seen_ids:
+                continue
+            seen_ids.add(jid)
+            snapshots.append(
+                JobStatusSnapshot(
+                    job_id=jid,
+                    title="Direct media download",
+                    stage="Processing",
+                )
+            )
+        return snapshots

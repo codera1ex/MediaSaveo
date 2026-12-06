@@ -2,6 +2,8 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
@@ -30,9 +32,25 @@ class AiogramDeliveryTransport:
         self._bot = bot
         self._upload_timeout_seconds = upload_timeout_seconds
         self._last_message_ids: list[int] = []
+        self._task_message_ids: dict[int, list[int]] = {}
+
+    @staticmethod
+    def _current_task_key() -> int | None:
+        task = asyncio.current_task()
+        return id(task) if task is not None else None
+
+    def _reset_message_ids(self) -> None:
+        key = self._current_task_key()
+        if key is not None:
+            self._task_message_ids[key] = []
+        else:
+            self._last_message_ids.clear()
 
     def pop_last_message_ids(self) -> tuple[int, ...]:
-        """Return and clear message IDs created by the most recent send call."""
+        """Return and clear message IDs created by the current task's send call."""
+        key = self._current_task_key()
+        if key is not None and key in self._task_message_ids:
+            return tuple(self._task_message_ids.pop(key))
         ids = tuple(self._last_message_ids)
         self._last_message_ids.clear()
         return ids
@@ -40,7 +58,11 @@ class AiogramDeliveryTransport:
     def _record_message_id(self, msg: object) -> None:
         mid = getattr(msg, "message_id", None)
         if isinstance(mid, int):
-            self._last_message_ids.append(mid)
+            key = self._current_task_key()
+            if key is not None:
+                self._task_message_ids.setdefault(key, []).append(mid)
+            else:
+                self._last_message_ids.append(mid)
 
     async def _send_with_retry[T](self, action: Callable[[], Awaitable[T]]) -> T:
         """Retry once on transient TelegramNetworkError or bounded TelegramRetryAfter."""
@@ -71,7 +93,7 @@ class AiogramDeliveryTransport:
         caption: str | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> None:
-        self._last_message_ids.clear()
+        self._reset_message_ids()
         try:
             if media_type == OutputKind.VIDEO_MP4.value:
                 msg = await self._send_with_retry(
@@ -131,7 +153,7 @@ class AiogramDeliveryTransport:
         caption: str | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
     ) -> tuple[str | None, str | None]:
-        self._last_message_ids.clear()
+        self._reset_message_ids()
         paths_to_validate = (
             [output.file_path, *output.extra_file_paths]
             if output.output_kind == OutputKind.ALBUM
@@ -146,8 +168,41 @@ class AiogramDeliveryTransport:
             )
         if output.output_kind == OutputKind.ALBUM:
             all_paths = [output.file_path, *output.extra_file_paths]
-            for idx in range(0, len(all_paths), _TELEGRAM_MEDIA_GROUP_MAX):
-                batch = all_paths[idx : idx + _TELEGRAM_MEDIA_GROUP_MAX]
+            valid_photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
+            photo_paths: list[Path] = []
+            fallback_doc_paths: list[Path] = []
+            for p in all_paths:
+                if (
+                    p.suffix.lower() in valid_photo_exts
+                    and p.stat().st_size <= _TELEGRAM_PHOTO_MAX_BYTES
+                ):
+                    photo_paths.append(p)
+                else:
+                    fallback_doc_paths.append(p)
+
+            caption_sent = False
+            for idx in range(0, len(photo_paths), _TELEGRAM_MEDIA_GROUP_MAX):
+                batch = photo_paths[idx : idx + _TELEGRAM_MEDIA_GROUP_MAX]
+                if len(batch) == 1:
+                    single_p = batch[0]
+                    single_caption = caption if not caption_sent else None
+
+                    async def _send_single_photo(
+                        p: Path = single_p,
+                        cap: str | None = single_caption,
+                    ) -> Any:
+                        return await self._bot.send_photo(
+                            chat_id=chat_id,
+                            photo=FSInputFile(p),
+                            caption=cap,
+                            request_timeout=self._upload_timeout_seconds,
+                        )
+
+                    msg = await self._send_with_retry(_send_single_photo)
+                    self._record_message_id(msg)
+                    caption_sent = True
+                    continue
+
                 media_group: list[
                     InputMediaAudio
                     | InputMediaDocument
@@ -157,7 +212,7 @@ class AiogramDeliveryTransport:
                 ] = [
                     InputMediaPhoto(
                         media=FSInputFile(path),
-                        caption=caption if idx == 0 and item_i == 0 else None,
+                        caption=caption if (not caption_sent and item_i == 0) else None,
                     )
                     for item_i, path in enumerate(batch)
                 ]
@@ -177,10 +232,32 @@ class AiogramDeliveryTransport:
                         request_timeout=self._upload_timeout_seconds,
                     )
 
-                msgs = await self._send_with_retry(_send_group)
-                if isinstance(msgs, list):
-                    for m in msgs:
-                        self._record_message_id(m)
+                try:
+                    msgs = await self._send_with_retry(_send_group)
+                    if isinstance(msgs, list):
+                        for m in msgs:
+                            self._record_message_id(m)
+                    caption_sent = True
+                except TelegramBadRequest:
+                    fallback_doc_paths.extend(batch)
+
+            for doc_path in fallback_doc_paths:
+                doc_caption = caption if not caption_sent else None
+
+                async def _send_fallback_doc(
+                    p: Path = doc_path,
+                    cap: str | None = doc_caption,
+                ) -> Any:
+                    return await self._bot.send_document(
+                        chat_id=chat_id,
+                        document=FSInputFile(p),
+                        caption=cap,
+                        request_timeout=self._upload_timeout_seconds,
+                    )
+
+                msg = await self._send_with_retry(_send_fallback_doc)
+                self._record_message_id(msg)
+                caption_sent = True
             return None, None
 
         input_file = FSInputFile(output.file_path)

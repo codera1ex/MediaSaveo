@@ -330,6 +330,13 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
         while not stop_event.is_set():
             try:
                 await queue.record_worker_heartbeat("discovery")
+                if len(in_flight) >= max(1, max_concurrent_discoveries):
+                    await asyncio.wait(
+                        list(in_flight),
+                        return_when=asyncio.FIRST_COMPLETED,
+                        timeout=1.0,
+                    )
+                    continue
                 task = await queue.dequeue_discovery(timeout_seconds=5)
                 if task is not None and not stop_event.is_set():
                     bg = asyncio.create_task(_run_bounded(task))

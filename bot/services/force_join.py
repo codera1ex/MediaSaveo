@@ -1,7 +1,12 @@
 """Force-Join channel membership verification service with short Redis TTL cache."""
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 from redis.asyncio import Redis
 
 _JOINED_STATUSES = frozenset({"creator", "administrator", "member"})
@@ -64,6 +69,7 @@ class ForceJoinService:
                 return False
 
         is_member = False
+        should_cache = True
         try:
             member = await bot.get_chat_member(
                 chat_id=_parse_chat_target(self._channel_id),
@@ -74,10 +80,13 @@ class ForceJoinService:
                 is_member = True
             elif status == "restricted":
                 is_member = bool(getattr(member, "is_member", False))
-        except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
+        except (TelegramRetryAfter, TelegramNetworkError, TimeoutError):
+            is_member = False
+            should_cache = False
+        except (TelegramBadRequest, TelegramForbiddenError):
             is_member = False
 
-        if self._redis is not None:
+        if should_cache and self._redis is not None:
             await self._redis.set(key, "1" if is_member else "0", ex=self._cache_ttl)
 
         return is_member

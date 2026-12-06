@@ -4,7 +4,9 @@ import secrets
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from database.models import GroupChat, ReferralEvent, StarWithdrawal, User
@@ -33,11 +35,46 @@ class UserRepository:
         telegram_user_id: int,
         username: str | None = None,
     ) -> tuple[User, bool]:
-        """Create or update a user, returning (user, is_new_user)."""
+        """Atomically create or update a user, returning (user, is_new_user)."""
         async with self._session_factory() as session:
-            user = await session.get(User, telegram_user_id)
             now = datetime.now(UTC)
+            dialect_name = session.bind.dialect.name if session.bind is not None else ""
             created = False
+
+            if dialect_name in {"postgresql", "sqlite"}:
+                insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
+                stmt = (
+                    insert_fn(User)
+                    .values(
+                        telegram_user_id=telegram_user_id,
+                        username=username,
+                        referral_code=_generate_referral_code(),
+                        last_active_at=now,
+                    )
+                    .on_conflict_do_nothing(index_elements=[User.telegram_user_id])
+                    .returning(User.telegram_user_id)
+                )
+                inserted_id = (await session.execute(stmt)).scalar_one_or_none()
+                created = inserted_id is not None
+                if not created:
+                    upd_values: dict[str, Any] = {"last_active_at": now}
+                    if username is not None:
+                        upd_values["username"] = username
+                    await session.execute(
+                        update(User)
+                        .where(User.telegram_user_id == telegram_user_id)
+                        .values(**upd_values)
+                    )
+                await session.commit()
+                user = await session.get(User, telegram_user_id)
+                assert user is not None
+                if not user.referral_code:
+                    user.referral_code = _generate_referral_code()
+                    await session.commit()
+                    await session.refresh(user)
+                return user, created
+
+            user = await session.get(User, telegram_user_id)
             if user is None:
                 created = True
                 user = User(

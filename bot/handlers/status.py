@@ -6,6 +6,7 @@ from aiogram.types import Message
 
 from bot.keyboards.common import build_status_keyboard
 from bot.services.job_facade import BotJobService
+from bot.services.telegram_retry import send_with_flood_guard
 from bot.ui.messages import build_status_card
 
 router = Router(name="status")
@@ -20,11 +21,19 @@ async def handle_status(
     if message.from_user is None:
         return
     if job_service is None:
-        await message.answer(build_status_card([]), reply_markup=build_status_keyboard())
+        await send_with_flood_guard(
+            lambda: message.answer(build_status_card([]), reply_markup=build_status_keyboard()),
+            scope="status_cmd",
+            chat_id=message.chat.id,
+        )
         return
 
     jobs = await job_service.list_user_jobs(user_id=message.from_user.id)
-    await message.answer(build_status_card(jobs), reply_markup=build_status_keyboard())
+    await send_with_flood_guard(
+        lambda: message.answer(build_status_card(jobs), reply_markup=build_status_keyboard()),
+        scope="status_cmd",
+        chat_id=message.chat.id,
+    )
 
 
 @router.message(Command("cancel"))

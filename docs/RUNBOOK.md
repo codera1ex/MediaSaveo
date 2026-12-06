@@ -42,6 +42,7 @@ docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 Services started:
 - `postgres` & `redis` (with healthchecks)
+- `migrate` (one-shot `alembic upgrade head` before `bot` and `worker-process` start)
 - `bot` (`aiogram 3` UI, inline mode, admin center, progress listener)
 - `worker-process` (`yt-dlp` / `gallery-dl` / `FFmpeg` + Bot-Token MTProto 2 GB uploader)
 - `worker-browser` (isolated non-root Playwright + Chromium discovery, `mem_limit: 1536m`)

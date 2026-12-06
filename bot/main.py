@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import hmac
 from html import escape
+from typing import Any, cast
 
 from aiogram import Bot, Dispatcher
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
@@ -18,6 +19,7 @@ from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
 from bot.ui.stickers import send_optional_sticker
+from core.cache.media_cache import TwoTierMediaCache
 from core.config import Settings, get_settings
 from core.logging import configure_logging, get_logger
 from core.providers.compatibility_registry import CompatibilityRegistry
@@ -33,9 +35,87 @@ from core.queue.redis_client import close_redis_client, get_redis_client_from_se
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from database.repositories.admin_repo import AdminRepository
+from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.job_repo import JobRepository
 from database.repositories.user_repo import UserRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
+
+
+async def _apply_terminal_progress_event(
+    *,
+    bot: Bot,
+    event: ProgressEvent,
+    handled_jobs: set[str],
+    success_sticker_id: str | None = None,
+) -> None:
+    if not event.completed or event.job_id in handled_jobs:
+        return
+    if len(handled_jobs) >= 2000:
+        handled_jobs.clear()
+    handled_jobs.add(event.job_id)
+
+    if event.stage == "Completed":
+        with contextlib.suppress(
+            TelegramBadRequest,
+            TelegramNetworkError,
+            TelegramRetryAfter,
+        ):
+            await bot.delete_message(
+                chat_id=event.chat_id,
+                message_id=event.message_id,
+            )
+        await send_optional_sticker(
+            bot,
+            chat_id=event.chat_id,
+            sticker_id=success_sticker_id,
+        )
+    elif event.stage == "Superseded" and event.detail:
+        with contextlib.suppress(
+            TelegramBadRequest,
+            TelegramNetworkError,
+            TelegramRetryAfter,
+        ):
+            await bot.edit_message_text(
+                chat_id=event.chat_id,
+                message_id=event.message_id,
+                text=(
+                    "🔄 <b>Replaced by Newer Link</b>\n\n"
+                    f"<blockquote>{escape(event.detail)}</blockquote>"
+                ),
+            )
+    elif event.stage in {"Failed", "Cancelled"} and event.detail:
+        with contextlib.suppress(
+            TelegramBadRequest,
+            TelegramNetworkError,
+            TelegramRetryAfter,
+        ):
+            await bot.edit_message_text(
+                chat_id=event.chat_id,
+                message_id=event.message_id,
+                text=build_error_card(event.detail),
+            )
+
+
+async def _replay_missed_terminal_events(
+    *,
+    bot: Bot,
+    redis_client: Redis,
+    handled_jobs: set[str],
+    success_sticker_id: str | None = None,
+) -> None:
+    if not hasattr(redis_client, "lrange"):
+        return
+    with contextlib.suppress(Exception):
+        raw_items = await cast(Any, redis_client).lrange("progress:terminal_events", 0, 50)
+        for raw in reversed(raw_items):
+            with contextlib.suppress(Exception):
+                event = ProgressEvent.model_validate_json(str(raw))
+                await _apply_terminal_progress_event(
+                    bot=bot,
+                    event=event,
+                    handled_jobs=handled_jobs,
+                    success_sticker_id=success_sticker_id,
+                )
 
 
 async def _progress_listener(
@@ -48,56 +128,29 @@ async def _progress_listener(
     """Subscribe to worker ProgressEvents for completion/error updates, keeping wait card clean."""
     _ = min_interval_seconds
     logger = get_logger("bot.progress_listener")
+    handled_jobs: set[str] = set()
     while True:
         pubsub = redis_client.pubsub()
         try:
             await pubsub.subscribe(PROGRESS_CHANNEL)
+            await _replay_missed_terminal_events(
+                bot=bot,
+                redis_client=redis_client,
+                handled_jobs=handled_jobs,
+                success_sticker_id=success_sticker_id,
+            )
             async for message in pubsub.listen():
                 if message.get("type") != "message":
                     continue
                 event = ProgressEvent.model_validate_json(str(message["data"]))
                 if not event.completed:
                     continue
-                if event.stage == "Completed":
-                    with contextlib.suppress(
-                        TelegramBadRequest,
-                        TelegramNetworkError,
-                        TelegramRetryAfter,
-                    ):
-                        await bot.delete_message(
-                            chat_id=event.chat_id,
-                            message_id=event.message_id,
-                        )
-                    await send_optional_sticker(
-                        bot,
-                        chat_id=event.chat_id,
-                        sticker_id=success_sticker_id,
-                    )
-                elif event.stage == "Superseded" and event.detail:
-                    with contextlib.suppress(
-                        TelegramBadRequest,
-                        TelegramNetworkError,
-                        TelegramRetryAfter,
-                    ):
-                        await bot.edit_message_text(
-                            chat_id=event.chat_id,
-                            message_id=event.message_id,
-                            text=(
-                                "🔄 <b>Replaced by Newer Link</b>\n\n"
-                                f"<blockquote>{escape(event.detail)}</blockquote>"
-                            ),
-                        )
-                elif event.stage in {"Failed", "Cancelled"} and event.detail:
-                    with contextlib.suppress(
-                        TelegramBadRequest,
-                        TelegramNetworkError,
-                        TelegramRetryAfter,
-                    ):
-                        await bot.edit_message_text(
-                            chat_id=event.chat_id,
-                            message_id=event.message_id,
-                            text=build_error_card(event.detail),
-                        )
+                await _apply_terminal_progress_event(
+                    bot=bot,
+                    event=event,
+                    handled_jobs=handled_jobs,
+                    success_sticker_id=success_sticker_id,
+                )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -213,7 +266,8 @@ async def run_bot() -> None:
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
     bot_started_at = await queue.record_runtime_startup("bot")
-    media_cache = None
+    cache_repo = MediaCacheRepository(session_factory)
+    media_cache = TwoTierMediaCache(redis_client=redis_client, repo=cache_repo)
     compat_registry = CompatibilityRegistry.load_from_manifests()
     circuit_breaker = ProviderCircuitBreaker()
 
@@ -258,6 +312,8 @@ async def run_bot() -> None:
         ],
         allow_non_standard_ports=settings.allow_non_standard_ports,
         max_redirect_hops=settings.max_redirect_hops,
+        circuit_breaker=circuit_breaker,
+        compat_registry=compat_registry,
     )
     job_service = OrchestratorJobService(
         user_repo=user_repo,

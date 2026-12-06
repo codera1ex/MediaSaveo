@@ -4,7 +4,12 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable
 
-from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+)
 
 from core.logging import get_logger
 
@@ -35,6 +40,8 @@ async def send_with_flood_guard[T](
     suppress_errors: tuple[type[Exception], ...] = (
         TelegramBadRequest,
         TelegramForbiddenError,
+        TelegramNetworkError,
+        TimeoutError,
     ),
 ) -> T | None:
     """Execute a Telegram API call safely, honoring TelegramRetryAfter without crashing.
@@ -76,6 +83,22 @@ async def send_with_flood_guard[T](
                 return None
             except suppress_errors:
                 return None
+        return None
+    except (TelegramNetworkError, TimeoutError) as exc:
+        logger.warning(
+            "telegram_transient_network_error",
+            scope=scope,
+            chat_id=str(chat_id),
+            error=str(exc),
+        )
+        if retry_once:
+            await asyncio.sleep(0.5)
+            try:
+                return await action()
+            except Exception as retry_exc:
+                if isinstance(retry_exc, (TelegramRetryAfter, *suppress_errors)):
+                    return None
+                raise
         return None
     except suppress_errors:
         return None

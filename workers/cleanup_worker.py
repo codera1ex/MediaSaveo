@@ -5,6 +5,7 @@ import contextlib
 import shutil
 import time
 from pathlib import Path
+from typing import Any, cast
 
 from aiogram import Bot
 from aiogram.exceptions import (
@@ -17,9 +18,13 @@ from redis.asyncio import Redis
 
 from bot.services.bot_factory import build_bot_from_settings
 from core.config import get_settings
-from core.delivery.auto_delete import pop_due_autodeletes
+from core.delivery.auto_delete import pop_due_autodeletes, schedule_message_autodelete
 from core.logging import configure_logging, get_logger
-from core.queue.job_queue import RedisJobQueue
+from core.queue.job_queue import (
+    PROCESSING_INFLIGHT_KEY,
+    PROCESSING_LEASES_KEY,
+    RedisJobQueue,
+)
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
 from database.repositories.cache_repo import MediaCacheRepository
@@ -41,20 +46,40 @@ def _workspace_last_activity_ts(workspace_dir: Path) -> float:
     return latest
 
 
+async def get_active_leased_job_ids(redis_client: Redis | None) -> set[str]:
+    """Return job IDs currently leased or in-flight in Redis so the reaper never deletes them."""
+    active_ids: set[str] = set()
+    if redis_client is None:
+        return active_ids
+    with contextlib.suppress(Exception):
+        r_client = cast(Any, redis_client)
+        if hasattr(redis_client, "hkeys"):
+            inflight = await r_client.hkeys(PROCESSING_INFLIGHT_KEY)
+            active_ids.update(str(jid) for jid in inflight)
+        if hasattr(redis_client, "zrange"):
+            leased = await r_client.zrange(PROCESSING_LEASES_KEY, 0, -1)
+            active_ids.update(str(jid) for jid in leased)
+    return active_ids
+
+
 def reap_orphaned_workspaces(
     temp_root: Path,
     *,
     ttl_seconds: int = 3600,
     now_ts: float | None = None,
+    active_job_ids: set[str] | None = None,
 ) -> int:
     """Delete job temp directories older than ttl_seconds and return count removed."""
     if not temp_root.exists() or not temp_root.is_dir():
         return 0
 
     current_ts = now_ts if now_ts is not None else time.time()
+    protected = active_job_ids or set()
     removed = 0
     for child in temp_root.iterdir():
         if not child.is_dir():
+            continue
+        if child.name in protected:
             continue
         try:
             age = current_ts - _workspace_last_activity_ts(child)
@@ -75,16 +100,30 @@ async def process_due_autodeletes(bot: Bot, redis_client: Redis | None) -> int:
             await bot.delete_message(chat_id=entry.chat_id, message_id=entry.message_id)
             deleted += 1
         except TelegramRetryAfter as exc:
-            await asyncio.sleep(min(float(exc.retry_after) + 0.5, 10.0))
-            with contextlib.suppress(
-                TelegramBadRequest,
-                TelegramForbiddenError,
-                TelegramNetworkError,
-                TelegramRetryAfter,
-            ):
+            wait_s = min(float(exc.retry_after) + 0.5, 10.0)
+            await asyncio.sleep(wait_s)
+            try:
                 await bot.delete_message(chat_id=entry.chat_id, message_id=entry.message_id)
                 deleted += 1
-        except (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError):
+            except (TelegramBadRequest, TelegramForbiddenError):
+                continue
+            except (TelegramNetworkError, TelegramRetryAfter, TimeoutError):
+                with contextlib.suppress(Exception):
+                    await schedule_message_autodelete(
+                        redis_client,
+                        chat_id=entry.chat_id,
+                        message_id=entry.message_id,
+                        delay_seconds=int(max(15.0, wait_s + 15.0)),
+                    )
+        except (TelegramNetworkError, TimeoutError):
+            with contextlib.suppress(Exception):
+                await schedule_message_autodelete(
+                    redis_client,
+                    chat_id=entry.chat_id,
+                    message_id=entry.message_id,
+                    delay_seconds=30,
+                )
+        except (TelegramBadRequest, TelegramForbiddenError):
             continue
     return deleted
 
@@ -126,15 +165,18 @@ async def run_cleanup_worker(interval_seconds: int = 900) -> None:
                 await process_due_autodeletes(bot, redis_client)
                 now = time.monotonic()
                 if (now - last_reap_at) >= interval_seconds:
+                    active_job_ids = await get_active_leased_job_ids(redis_client)
                     removed = reap_orphaned_workspaces(
                         settings.job_temp_root,
                         ttl_seconds=settings.job_temp_ttl_seconds,
+                        active_job_ids=active_job_ids,
                     )
                     shm_root = Path("/dev/shm/mediasaveo/jobs")
                     if shm_root.exists():
                         removed += reap_orphaned_workspaces(
                             shm_root,
                             ttl_seconds=settings.job_temp_ttl_seconds,
+                            active_job_ids=active_job_ids,
                         )
                     if removed > 0:
                         logger.info("reaped_orphaned_workspaces", count=removed)

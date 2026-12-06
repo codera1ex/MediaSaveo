@@ -24,6 +24,8 @@ PROCESSING_OWNERS_KEY = "queue:process:owners"
 DELIVERY_DONE_KEY_PREFIX = "delivery:done:"
 DEFAULT_LEASE_SECONDS = 300.0
 PROGRESS_CHANNEL = "progress_events"
+PROGRESS_TERMINAL_LIST_KEY = "progress:terminal_events"
+PROGRESS_TERMINAL_MAX_LEN = 200
 RUNTIME_STARTUP_KEY_PREFIX = "runtime:started_at:"
 WORKER_HEARTBEAT_KEY_PREFIX = "runtime:heartbeat:"
 SINGLEFLIGHT_KEY_PREFIX = "singleflight:"
@@ -568,8 +570,21 @@ class RedisJobQueue:
         )
 
     async def publish_progress(self, event: ProgressEvent) -> None:
-        """Publish a progress update event to subscribers."""
-        await self._redis.publish(PROGRESS_CHANNEL, event.model_dump_json())
+        """Publish a progress update event and durably buffer terminal events for reconnects."""
+        payload = event.model_dump_json()
+        if event.completed and hasattr(self._redis, "lpush"):
+            with contextlib.suppress(Exception):
+                await cast(Awaitable[int], self._redis.lpush(PROGRESS_TERMINAL_LIST_KEY, payload))
+                if hasattr(self._redis, "ltrim"):
+                    await cast(
+                        Awaitable[str],
+                        self._redis.ltrim(
+                            PROGRESS_TERMINAL_LIST_KEY, 0, PROGRESS_TERMINAL_MAX_LEN - 1
+                        ),
+                    )
+                if hasattr(self._redis, "expire"):
+                    await self._redis.expire(PROGRESS_TERMINAL_LIST_KEY, 300)
+        await self._redis.publish(PROGRESS_CHANNEL, payload)
 
     async def get_total_queue_depth(self) -> int:
         """Return total pending tasks across discovery, browser, and processing queues."""

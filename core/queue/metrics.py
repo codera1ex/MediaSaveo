@@ -25,6 +25,7 @@ async def record_pipeline_outcome(
     *,
     completed: bool,
     cache_hit: bool = False,
+    direct_mode: bool = False,
     job_id: str | None = None,
     user_id: int | None = None,
     provider_id: str | None = None,
@@ -40,6 +41,8 @@ async def record_pipeline_outcome(
     key = _day_key(now)
     with contextlib.suppress(Exception):
         await client.hincrby(key, "total_jobs", 1)
+        if direct_mode:
+            await client.hincrby(key, "direct_jobs", 1)
         if completed:
             await client.hincrby(key, "completed_jobs", 1)
             if cache_hit:
@@ -70,6 +73,7 @@ async def read_pipeline_metrics_24h(redis_client: Redis | None) -> dict[str, int
         "completed_jobs_24h": 0,
         "failed_jobs_24h": 0,
         "cache_hits_24h": 0,
+        "direct_jobs_24h": 0,
     }
     if redis_client is None:
         return empty
@@ -86,6 +90,7 @@ async def read_pipeline_metrics_24h(redis_client: Redis | None) -> dict[str, int
             totals["completed_jobs_24h"] += int(raw.get("completed_jobs", 0) or 0)
             totals["failed_jobs_24h"] += int(raw.get("failed_jobs", 0) or 0)
             totals["cache_hits_24h"] += int(raw.get("cache_hits", 0) or 0)
+            totals["direct_jobs_24h"] += int(raw.get("direct_jobs", 0) or 0)
     return totals
 
 

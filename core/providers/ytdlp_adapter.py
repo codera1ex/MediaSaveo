@@ -6,6 +6,7 @@ import contextvars
 import importlib.util
 import re
 import shutil
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -1405,9 +1406,12 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         loop = asyncio.get_running_loop()
         last_hook_emit = 0.0
+        cancel_event = threading.Event()
 
         def _hook(data: dict[str, Any]) -> None:
             nonlocal last_hook_emit
+            if cancel_event.is_set():
+                raise yt_dlp.utils.DownloadError("Extraction cancelled or timed out.")
             if progress_cb is None:
                 return
             status = data.get("status")
@@ -1477,23 +1481,28 @@ class YtDlpAdapter(BaseProviderAdapter):
 
         async def _execute_attempt(attempt_opts: dict[str, Any]) -> Path:
             self._last_download_metadata = {}
-            if "proxy" not in attempt_opts:
-                async with SSRFEgressProxy(
-                    allow_non_standard_ports=self._allow_non_standard_ports
-                ) as egress_url:
-                    tok = _YTDLP_EGRESS_PROXY_URL.set(egress_url)
-                    try:
-                        candidate = await asyncio.wait_for(
-                            asyncio.to_thread(self._download_sync, download_url, attempt_opts),
-                            timeout=self._download_timeout,
-                        )
-                    finally:
-                        _YTDLP_EGRESS_PROXY_URL.reset(tok)
-            else:
-                candidate = await asyncio.wait_for(
-                    asyncio.to_thread(self._download_sync, download_url, attempt_opts),
-                    timeout=self._download_timeout,
-                )
+            cancel_event.clear()
+            try:
+                if "proxy" not in attempt_opts:
+                    async with SSRFEgressProxy(
+                        allow_non_standard_ports=self._allow_non_standard_ports
+                    ) as egress_url:
+                        tok = _YTDLP_EGRESS_PROXY_URL.set(egress_url)
+                        try:
+                            candidate = await asyncio.wait_for(
+                                asyncio.to_thread(self._download_sync, download_url, attempt_opts),
+                                timeout=self._download_timeout,
+                            )
+                        finally:
+                            _YTDLP_EGRESS_PROXY_URL.reset(tok)
+                else:
+                    candidate = await asyncio.wait_for(
+                        asyncio.to_thread(self._download_sync, download_url, attempt_opts),
+                        timeout=self._download_timeout,
+                    )
+            except (TimeoutError, asyncio.CancelledError):
+                cancel_event.set()
+                raise
             resolved = _resolve_nonempty_download(candidate, workspace_dir)
             if metadata_out is not None and self._last_download_metadata:
                 metadata_out.update(self._last_download_metadata)

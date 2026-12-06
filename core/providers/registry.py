@@ -7,12 +7,14 @@ import httpx
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter
+from core.providers.compatibility_registry import CompatibilityRegistry
 from core.providers.terabox_provider import is_terabox_url
 from core.providers.webpage_fallback import (
     discover_webpage_fallback,
     is_instagram_url,
     is_pinterest_url,
 )
+from core.queue.circuit_breaker import ProviderCircuitBreaker
 
 
 class ProviderRegistry:
@@ -25,17 +27,42 @@ class ProviderRegistry:
         allow_non_standard_ports: bool = False,
         max_redirect_hops: int = 5,
         http_client: httpx.AsyncClient | None = None,
+        circuit_breaker: ProviderCircuitBreaker | None = None,
+        compat_registry: CompatibilityRegistry | None = None,
     ) -> None:
         self._adapters = adapters
         self._allow_non_standard_ports = allow_non_standard_ports
         self._max_redirect_hops = max_redirect_hops
         self._http_client = http_client
+        self._circuit_breaker = circuit_breaker
+        self._compat_registry = compat_registry
+
+    def is_provider_available(self, provider_id: str) -> bool:
+        """Return True if provider_id is enabled in compatibility registry and circuit is closed."""
+        if self._compat_registry is not None:
+            entry = self._compat_registry.entries.get(provider_id)
+            if entry is not None and entry.status == "disabled":
+                return False
+        return not (
+            self._circuit_breaker is not None
+            and not self._circuit_breaker.allow_request(provider_id)
+        )
 
     def resolve(self, url: str) -> BaseProviderAdapter:
-        """Return the first adapter capable of handling url."""
+        """Return the first available adapter capable of handling url."""
+        matched_unavailable = False
         for adapter in self._adapters:
-            if adapter.can_handle(url):
-                return adapter
+            if not adapter.can_handle(url):
+                continue
+            if not self.is_provider_available(adapter.provider_id):
+                matched_unavailable = True
+                continue
+            return adapter
+        if matched_unavailable:
+            raise MediaSaveoError(
+                ErrorCode.SOURCE_UNAVAILABLE,
+                "Provider is temporarily disabled or circuit-open.",
+            )
         raise MediaSaveoError(
             ErrorCode.SOURCE_UNSUPPORTED,
             "No provider adapter matched the submitted URL.",
@@ -52,11 +79,24 @@ class ProviderRegistry:
         for adapter in self._adapters:
             if not adapter.can_handle(url):
                 continue
+            if not self.is_provider_available(adapter.provider_id):
+                last_error = MediaSaveoError(
+                    ErrorCode.SOURCE_UNAVAILABLE,
+                    f"Provider '{adapter.provider_id}' is temporarily disabled or circuit-open.",
+                )
+                continue
             try:
                 result = await adapter.discover(url, max_items=max_items)
                 if result.count_kind != DiscoveryCountKind.ZERO:
+                    if self._circuit_breaker is not None:
+                        self._circuit_breaker.record_success(adapter.provider_id)
                     return result
             except MediaSaveoError as exc:
+                if (
+                    self._circuit_breaker is not None
+                    and exc.code == ErrorCode.SOURCE_UNAVAILABLE
+                ):
+                    self._circuit_breaker.record_failure(adapter.provider_id, error=str(exc))
                 if adapter.provider_id == "terabox" or is_terabox_url(url):
                     raise
                 if exc.code in {ErrorCode.INVALID_URL, ErrorCode.UNSAFE_DESTINATION}:
@@ -67,6 +107,8 @@ class ProviderRegistry:
                     raise
                 last_error = exc
             except OSError as exc:
+                if self._circuit_breaker is not None:
+                    self._circuit_breaker.record_failure(adapter.provider_id, error=str(exc))
                 last_error = MediaSaveoError(ErrorCode.SOURCE_UNAVAILABLE, str(exc))
 
         if last_error is None or last_error.code in {
