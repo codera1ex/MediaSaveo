@@ -335,7 +335,7 @@ def test_alembic_single_head_includes_referral_migration() -> None:
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["20261206_0003"]
+    assert heads == ["20261206_0004"]
 
 
 def test_error_card_includes_halocaine_and_start_keyboard_has_add_to_group() -> None:

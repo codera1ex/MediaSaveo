@@ -1,12 +1,13 @@
 """SQLAlchemy 2.0 ORM models matching TELEGRAM_BOT_MASTER_PLAN.md Section 5."""
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -257,3 +258,31 @@ class StarWithdrawal(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class GroupChat(Base):
+    """Tracked Telegram group/supergroup where the bot is or was a member."""
+
+    __tablename__ = "group_chats"
+
+    chat_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    chat_type: Mapped[str] = mapped_column(
+        String(32), default="group", server_default="group", nullable=False
+    )
+    is_active: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default="true", nullable=False, index=True
+    )
+    total_downloads: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    today_downloads: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    last_download_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    last_active_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )

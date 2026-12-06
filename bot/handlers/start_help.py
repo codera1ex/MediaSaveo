@@ -380,24 +380,40 @@ async def handle_bot_added_to_group(
     event: ChatMemberUpdated,
     settings: Settings | None = None,
     redis_client: Redis | None = None,
+    user_repo: UserRepository | None = None,
 ) -> None:
-    """Send welcome banner card when the bot is newly added to a group/supergroup."""
+    """Track group membership and send welcome banner card when added to a group."""
     chat_type = str(getattr(event.chat, "type", "")).lower()
     if chat_type not in _GROUP_CHAT_TYPES:
         return
 
     group_title = getattr(event.chat, "title", None)
+    if user_repo is not None:
+        upsert_grp = getattr(user_repo, "upsert_group_chat", None)
+        if callable(upsert_grp):
+            with contextlib.suppress(Exception):
+                res = upsert_grp(
+                    chat_id=event.chat.id,
+                    title=group_title,
+                    chat_type=chat_type,
+                    is_active=True,
+                )
+                if inspect.isawaitable(res):
+                    await res
+
     caption = build_start_message()
     if group_title:
         caption = f"🏠 <b>{escape(group_title)}</b>\n\n{caption}"
         if len(caption) > 1024:
             caption = caption[:1021] + "..."
 
+    bot = getattr(event, "bot", None)
+    bot_username = await _resolve_bot_username(bot)
     await _send_welcome_card(
         chat_id=event.chat.id,
         caption=caption,
-        reply_markup=build_start_keyboard(),
-        bot=getattr(event, "bot", None),
+        reply_markup=build_start_keyboard(bot_username),
+        bot=bot,
         settings=settings,
         redis_client=redis_client,
     )
@@ -407,13 +423,25 @@ async def handle_bot_added_to_group(
 async def handle_user_blocked_bot(
     event: ChatMemberUpdated,
     settings: Settings | None = None,
+    user_repo: UserRepository | None = None,
 ) -> None:
-    """Log when a user blocks/stops the bot in private chat."""
+    """Log private-chat bot blocks and mark removed groups as inactive."""
     chat_type = str(getattr(event.chat, "type", "")).lower()
-    if chat_type != "private":
-        return
     new_status = getattr(event.new_chat_member, "status", None)
     if new_status not in {ChatMemberStatus.KICKED, ChatMemberStatus.LEFT, "kicked", "left"}:
+        return
+
+    if chat_type in _GROUP_CHAT_TYPES:
+        if user_repo is not None:
+            mark_fn = getattr(user_repo, "mark_group_inactive", None)
+            if callable(mark_fn):
+                with contextlib.suppress(Exception):
+                    res = mark_fn(chat_id=event.chat.id)
+                    if inspect.isawaitable(res):
+                        await res
+        return
+
+    if chat_type != "private":
         return
     user_log_ch = getattr(settings, "user_log_channel_id", None) if settings else None
     if not user_log_ch:
@@ -439,6 +467,7 @@ async def handle_group_mention(
     message: Message,
     settings: Settings | None = None,
     redis_client: Redis | None = None,
+    user_repo: UserRepository | None = None,
 ) -> None:
     """Activate cleanly when a user tags @botusername in a group without a URL."""
     bot = getattr(message, "bot", None)
@@ -449,11 +478,24 @@ async def handle_group_mention(
     if f"@{bot_username.lower()}" not in raw:
         return
 
+    if user_repo is not None:
+        upsert_grp = getattr(user_repo, "upsert_group_chat", None)
+        if callable(upsert_grp):
+            with contextlib.suppress(Exception):
+                res = upsert_grp(
+                    chat_id=message.chat.id,
+                    title=getattr(message.chat, "title", None),
+                    chat_type=str(getattr(message.chat, "type", "group")).lower(),
+                    is_active=True,
+                )
+                if inspect.isawaitable(res):
+                    await res
+
     first_name = message.from_user.first_name if message.from_user else None
     await _send_welcome_card(
         chat_id=message.chat.id,
         caption=build_start_message(first_name),
-        reply_markup=build_start_keyboard(),
+        reply_markup=build_start_keyboard(bot_username),
         message=message,
         bot=bot,
         settings=settings,

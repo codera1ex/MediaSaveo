@@ -7,7 +7,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from database.models import ReferralEvent, StarWithdrawal, User
+from database.models import GroupChat, ReferralEvent, StarWithdrawal, User
 
 STARS_PER_REFERRAL = 2
 MIN_WITHDRAW_STARS = 15
@@ -339,3 +339,86 @@ class UserRepository:
             )
             result = await session.execute(stmt)
             return list(result.scalars().all())
+
+    async def upsert_group_chat(
+        self,
+        *,
+        chat_id: int,
+        title: str | None = None,
+        chat_type: str = "group",
+        is_active: bool = True,
+    ) -> GroupChat:
+        """Create or update a tracked group/supergroup record."""
+        async with self._session_factory() as session:
+            grp = await session.get(GroupChat, chat_id)
+            now = datetime.now(UTC)
+            if grp is None:
+                grp = GroupChat(
+                    chat_id=chat_id,
+                    title=title[:256] if title else None,
+                    chat_type=chat_type[:32],
+                    is_active=is_active,
+                    joined_at=now,
+                    last_active_at=now,
+                )
+                session.add(grp)
+            else:
+                if title:
+                    grp.title = title[:256]
+                if chat_type:
+                    grp.chat_type = chat_type[:32]
+                grp.is_active = is_active
+                grp.last_active_at = now
+            await session.commit()
+            await session.refresh(grp)
+            return grp
+
+    async def mark_group_inactive(self, *, chat_id: int) -> bool:
+        """Mark a group chat inactive when the bot is removed/kicked."""
+        async with self._session_factory() as session:
+            grp = await session.get(GroupChat, chat_id)
+            if grp is None:
+                return False
+            grp.is_active = False
+            grp.last_active_at = datetime.now(UTC)
+            await session.commit()
+            return True
+
+    async def record_group_download(
+        self,
+        *,
+        chat_id: int,
+        title: str | None = None,
+    ) -> None:
+        """Increment persistent group download counters (total + UTC today)."""
+        if chat_id >= 0:
+            return
+        async with self._session_factory() as session:
+            now = datetime.now(UTC)
+            today_utc = now.date()
+            grp = await session.get(GroupChat, chat_id)
+            if grp is None:
+                grp = GroupChat(
+                    chat_id=chat_id,
+                    title=title[:256] if title else None,
+                    chat_type="supergroup",
+                    is_active=True,
+                    total_downloads=1,
+                    today_downloads=1,
+                    last_download_date=today_utc,
+                    joined_at=now,
+                    last_active_at=now,
+                )
+                session.add(grp)
+            else:
+                if title:
+                    grp.title = title[:256]
+                grp.is_active = True
+                grp.total_downloads = int(grp.total_downloads or 0) + 1
+                if grp.last_download_date == today_utc:
+                    grp.today_downloads = int(grp.today_downloads or 0) + 1
+                else:
+                    grp.today_downloads = 1
+                    grp.last_download_date = today_utc
+                grp.last_active_at = now
+            await session.commit()

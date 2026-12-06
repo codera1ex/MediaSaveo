@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from database.models import AdminAuditLog, Job, MediaCache, ProviderRegistry, User
+from database.models import AdminAuditLog, GroupChat, Job, MediaCache, ProviderRegistry, User
 from database.repositories.job_repo import ACTIVE_JOB_STATUSES
 
 
@@ -42,19 +42,40 @@ class AdminRepository:
             completed_jobs = await session.scalar(
                 select(func.count(Job.id)).where(Job.created_at >= since, Job.status == "COMPLETED")
             )
-            total_groups = await session.scalar(
-                select(func.count(func.distinct(Job.chat_id))).where(Job.chat_id < 0)
+            total_groups_tracked = await session.scalar(
+                select(func.count(GroupChat.chat_id)).where(GroupChat.is_active.is_(True))
             )
-            active_groups_24h = await session.scalar(
+            active_groups_tracked = await session.scalar(
+                select(func.count(GroupChat.chat_id)).where(
+                    GroupChat.is_active.is_(True),
+                    GroupChat.last_active_at >= since,
+                )
+            )
+            tracked_group_dl_total = await session.scalar(
+                select(func.coalesce(func.sum(GroupChat.total_downloads), 0))
+            )
+            tracked_group_dl_today = await session.scalar(
+                select(func.coalesce(func.sum(GroupChat.today_downloads), 0)).where(
+                    GroupChat.last_download_date == now.date()
+                )
+            )
+            job_groups_extra = await session.scalar(
+                select(func.count(func.distinct(Job.chat_id))).where(
+                    Job.chat_id < 0,
+                    ~Job.chat_id.in_(select(GroupChat.chat_id)),
+                )
+            )
+            job_active_groups_extra = await session.scalar(
                 select(func.count(func.distinct(Job.chat_id))).where(
                     Job.chat_id < 0,
                     Job.created_at >= since,
+                    ~Job.chat_id.in_(select(GroupChat.chat_id)),
                 )
             )
-            total_group_downloads = await session.scalar(
+            job_group_dl_total = await session.scalar(
                 select(func.count(Job.id)).where(Job.chat_id < 0, Job.status == "COMPLETED")
             )
-            today_group_downloads = await session.scalar(
+            job_group_dl_today = await session.scalar(
                 select(func.count(Job.id)).where(
                     Job.chat_id < 0,
                     Job.status == "COMPLETED",
@@ -64,10 +85,18 @@ class AdminRepository:
             return {
                 "total_users": int(total_users or 0),
                 "dau_24h": int(dau_24h or 0),
-                "total_groups": int(total_groups or 0),
-                "active_groups_24h": int(active_groups_24h or 0),
-                "total_group_downloads": int(total_group_downloads or 0),
-                "today_group_downloads": int(today_group_downloads or 0),
+                "total_groups": int(total_groups_tracked or 0) + int(job_groups_extra or 0),
+                "active_groups_24h": (
+                    int(active_groups_tracked or 0) + int(job_active_groups_extra or 0)
+                ),
+                "total_group_downloads": max(
+                    int(tracked_group_dl_total or 0),
+                    int(job_group_dl_total or 0),
+                ),
+                "today_group_downloads": max(
+                    int(tracked_group_dl_today or 0),
+                    int(job_group_dl_today or 0),
+                ),
                 "total_jobs_24h": int(total_jobs or 0),
                 "completed_jobs_24h": int(completed_jobs or 0),
                 "cache_hits_24h": int(cache_hits or 0),
@@ -75,6 +104,17 @@ class AdminRepository:
                 "active_jobs": int(active_jobs or 0),
                 "cached_entries": int(cached_entries or 0),
             }
+
+    async def list_group_chats(self, *, limit: int = 15) -> list[GroupChat]:
+        """Return tracked Telegram group/supergroup chats ordered by activity."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(GroupChat)
+                .order_by(GroupChat.is_active.desc(), GroupChat.last_active_at.desc())
+                .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
 
     async def list_recent_errors(self, *, limit: int = 5) -> list[Job]:
         """Return recent failed jobs for /stats operator inspection."""

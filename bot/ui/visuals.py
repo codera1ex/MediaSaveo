@@ -20,6 +20,9 @@ from bot.services.telegram_retry import send_with_flood_guard
 from core.config import Settings
 
 DEFAULT_WELCOME_BANNER_PATH = (
+    Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.png"
+)
+FALLBACK_WELCOME_BANNER_PATH = (
     Path(__file__).resolve().parent.parent / "assets" / "welcome_banner.jpg"
 )
 DEFAULT_BOT_DP_PATH = Path(__file__).resolve().parent.parent / "assets" / "bot_dp.jpg"
@@ -84,10 +87,15 @@ def resolve_visual_asset(
 
 def resolve_welcome_banner(settings: Settings | None = None) -> FSInputFile | URLInputFile | None:
     """Resolve the welcome banner asset from settings or the built-in default asset."""
+    default_asset = (
+        DEFAULT_WELCOME_BANNER_PATH
+        if DEFAULT_WELCOME_BANNER_PATH.is_file()
+        else FALLBACK_WELCOME_BANNER_PATH
+    )
     return resolve_visual_asset(
         getattr(settings, "welcome_banner_path", None) if settings is not None else None,
         getattr(settings, "welcome_banner_url", None) if settings is not None else None,
-        default_path=DEFAULT_WELCOME_BANNER_PATH,
+        default_path=default_asset,
     )
 
 

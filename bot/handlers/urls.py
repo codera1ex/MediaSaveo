@@ -116,6 +116,18 @@ async def _process_url_intake_impl(
         return
 
     is_group = str(getattr(message.chat, "type", "")).lower() in {"group", "supergroup"}
+    if is_group and job_service is not None:
+        urepo = getattr(job_service, "_user_repo", None)
+        upsert_grp = getattr(urepo, "upsert_group_chat", None) if urepo is not None else None
+        if callable(upsert_grp):
+            _fire_bg_ui(
+                upsert_grp(
+                    chat_id=message.chat.id,
+                    title=getattr(message.chat, "title", None),
+                    chat_type=str(getattr(message.chat, "type", "group")).lower(),
+                    is_active=True,
+                )
+            )
 
     max_age = (
         float(settings.stale_request_max_age_seconds)

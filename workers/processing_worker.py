@@ -72,6 +72,7 @@ from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
 from database.repositories.cache_repo import MediaCacheRepository
 from database.repositories.job_repo import JobRepository
+from database.repositories.user_repo import UserRepository
 from database.session import create_session_factory, create_warm_engine_from_settings
 
 logger = get_logger("workers.processing")
@@ -115,6 +116,7 @@ async def process_media_task(
     singleflight_lock_ttl_seconds: int = 120,
     singleflight_wait_seconds: float = 15.0,
     download_log_channel_id: int | None = None,
+    user_repo: UserRepository | None = None,
 ) -> None:
     """Execute a single download -> FFmpeg -> delivery job with guaranteed zero-retention purge."""
     job_uuid = UUID(task.job_id)
@@ -842,6 +844,10 @@ async def process_media_task(
         await _schedule_safety_autodelete()
         await _purge_job_records()
         await _emit("Completed", title=item_title, percent=100.0, completed=True)
+        if task.chat_id < 0 and user_repo is not None:
+            rec_grp = getattr(user_repo, "record_group_download", None)
+            if callable(rec_grp):
+                _spawn_bg(rec_grp(chat_id=task.chat_id))
         if download_log_channel_id and bot is not None:
             _spawn_bg(
                 send_download_log(
@@ -936,6 +942,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     session_factory = create_session_factory(engine)
     job_repo = JobRepository(session_factory)
     cache_repo = MediaCacheRepository(session_factory)
+    user_repo = UserRepository(session_factory)
     redis_client = get_redis_client_from_settings(settings)
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
@@ -1055,6 +1062,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 singleflight_lock_ttl_seconds=settings.singleflight_lock_ttl_seconds,
                 singleflight_wait_seconds=settings.singleflight_wait_seconds,
                 download_log_channel_id=settings.download_log_channel_id,
+                user_repo=user_repo,
             )
 
     def _log_task_done(done_task: asyncio.Task[None]) -> None:

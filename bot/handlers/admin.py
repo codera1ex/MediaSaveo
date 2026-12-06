@@ -53,6 +53,10 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
             ],
             [
+                InlineKeyboardButton(text="💬 Groups", callback_data="adm:groups"),
+                InlineKeyboardButton(text="⚠️ Failures", callback_data="adm:failures"),
+            ],
+            [
                 InlineKeyboardButton(text="🎁 Referrals", callback_data="adm:referrals"),
                 InlineKeyboardButton(text="⭐ Withdrawals", callback_data="adm:withdrawals"),
             ],
@@ -360,6 +364,80 @@ async def _render_users_panel(user_repo: UserRepository | None) -> tuple[str, In
     return "\n".join(lines), kb
 
 
+async def _render_groups_panel(
+    admin_repo: AdminRepository | None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    groups: list[object] = []
+    if admin_repo is not None:
+        fn = getattr(admin_repo, "list_group_chats", None)
+        if callable(fn):
+            res = fn(limit=12)
+            groups = await res if inspect.isawaitable(res) else list(res)
+
+    lines = [f"💬 <b>Groups &amp; Chats</b> · <b>{len(groups)}</b> tracked", "", "<blockquote>"]
+    if not groups:
+        lines.append("No groups tracked yet. Add the bot to a group to track it live.")
+    else:
+        for grp in groups:
+            cid = getattr(grp, "chat_id", 0)
+            title = escape(str(getattr(grp, "title", None) or f"Group {cid}")[:48])
+            active = bool(getattr(grp, "is_active", True))
+            badge = "✅" if active else "⏸"
+            tot_dl = int(getattr(grp, "total_downloads", 0) or 0)
+            today_dl = int(getattr(grp, "today_downloads", 0) or 0)
+            lines.append(
+                f"{badge} <b>{title}</b> (<code>{cid}</code>) · "
+                f"<b>{tot_dl}</b> dl (today: <b>{today_dl}</b>)"
+            )
+    lines.append("</blockquote>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Refresh Groups", callback_data="adm:groups"),
+                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+            ]
+        ]
+    )
+    return "\n".join(lines), kb
+
+
+async def _render_failures_panel(
+    admin_repo: AdminRepository | None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    errors: list[Job] = []
+    if admin_repo is not None:
+        res = admin_repo.list_recent_errors(limit=8)
+        errors = await res if inspect.isawaitable(res) else list(res)
+
+    lines = [
+        f"⚠️ <b>Recent Failures &amp; Diagnostics</b> · <b>{len(errors)}</b>",
+        "",
+        "<blockquote>",
+    ]
+    if not errors:
+        lines.append("✅ No recent failed jobs recorded.")
+    else:
+        for job in errors:
+            code = escape(str(getattr(job, "error_code", None) or "FAILED"))
+            prov = escape(str(getattr(job, "provider_id", None) or "unknown"))
+            msg = escape(str(getattr(job, "error_message", None) or "No details")[:80])
+            lines.append(
+                f"• <code>{code}</code> [<code>{prov}</code>] user <code>{job.user_id}</code>: "
+                f"{msg}"
+            )
+    lines.append("</blockquote>")
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="Clear Failed", callback_data="adm:clear_failed"),
+                InlineKeyboardButton(text="Refresh", callback_data="adm:failures"),
+            ],
+            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
+        ]
+    )
+    return "\n".join(lines), kb
+
+
 async def _render_referrals_panel(
     admin_repo: AdminRepository | None,
     user_repo: UserRepository | None,
@@ -550,6 +628,26 @@ async def handle_admin_system(
     if admin_repo is not None and message.from_user is not None:
         await admin_repo.record_audit_log(admin_user_id=message.from_user.id, command="/system")
     await message.answer(card, reply_markup=_admin_back_keyboard())
+
+
+@router.message(Command("groups"))
+async def handle_admin_groups(
+    message: Message,
+    admin_repo: AdminRepository | None = None,
+) -> None:
+    """Display tracked joined groups and per-group download counts."""
+    card, kb = await _render_groups_panel(admin_repo)
+    await message.answer(card, reply_markup=kb)
+
+
+@router.message(Command("failures"))
+async def handle_admin_failures(
+    message: Message,
+    admin_repo: AdminRepository | None = None,
+) -> None:
+    """Display recent failed jobs with provider and error diagnostics."""
+    card, kb = await _render_failures_panel(admin_repo)
+    await message.answer(card, reply_markup=kb)
 
 
 @router.message(Command("referrals"))
@@ -1201,6 +1299,20 @@ async def handle_admin_callback(
 
     if action == "users":
         card, kb = await _render_users_panel(user_repo)
+        await safe_edit_message(callback.message, card, reply_markup=kb)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.answer()
+        return
+
+    if action == "groups":
+        card, kb = await _render_groups_panel(admin_repo)
+        await safe_edit_message(callback.message, card, reply_markup=kb)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.answer()
+        return
+
+    if action == "failures":
+        card, kb = await _render_failures_panel(admin_repo)
         await safe_edit_message(callback.message, card, reply_markup=kb)
         with contextlib.suppress(TelegramBadRequest):
             await callback.answer()
