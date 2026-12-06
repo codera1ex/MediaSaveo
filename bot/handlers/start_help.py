@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from aiogram import Bot, F, Router
+from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, Command, CommandStart
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, Message
@@ -24,6 +25,7 @@ from bot.keyboards.common import (
 )
 from bot.middlewares.auth_admin import is_admin_user
 from bot.services.callback_store import CallbackStore
+from bot.services.channel_logs import send_user_blocked_log, send_user_first_start_log
 from bot.services.force_join import ForceJoinService
 from bot.services.job_facade import BotJobService
 from bot.services.telegram_retry import send_with_flood_guard
@@ -219,13 +221,23 @@ async def handle_start(
     verified_referrer_id: int | None = None
     start_payload = _extract_start_payload(getattr(message, "text", None))
 
+    is_new_user = False
     if message.from_user is not None:
         first_name = message.from_user.first_name
         if user_repo is not None:
-            await user_repo.upsert_user(
-                message.from_user.id,
-                username=message.from_user.username,
-            )
+            track_fn = getattr(user_repo, "upsert_user_track_new", None)
+            if callable(track_fn) and (
+                isinstance(user_repo, UserRepository) or inspect.iscoroutinefunction(track_fn)
+            ):
+                _, is_new_user = await track_fn(
+                    message.from_user.id,
+                    username=message.from_user.username,
+                )
+            else:
+                await user_repo.upsert_user(
+                    message.from_user.id,
+                    username=message.from_user.username,
+                )
 
     if start_payload and start_payload.startswith("dl_") and not is_group:
         inline_url = await consume_inline_url_token(start_payload[3:], redis_client)
@@ -321,6 +333,35 @@ async def handle_start(
                     referred_user_id=message.from_user.id,
                 )
             )
+        user_log_ch = getattr(settings, "user_log_channel_id", None) if settings else None
+        if is_new_user and user_log_ch:
+            ref_id: int | None = verified_referrer_id
+            ref_uname: str | None = None
+            if ref_id is None and user_repo is not None:
+                with contextlib.suppress(Exception):
+                    st_fn = getattr(user_repo, "get_referral_stats", None)
+                    if callable(st_fn):
+                        st_res = st_fn(message.from_user.id)
+                        st = await st_res if inspect.isawaitable(st_res) else st_res
+                        if isinstance(st, dict) and isinstance(st.get("referred_by_user_id"), int):
+                            ref_id = st["referred_by_user_id"]
+            if ref_id is not None and user_repo is not None:
+                with contextlib.suppress(Exception):
+                    ref_user = await user_repo.get_user(ref_id)
+                    if ref_user is not None:
+                        ref_uname = getattr(ref_user, "username", None)
+            tasks.append(
+                send_user_first_start_log(
+                    bot=bot,
+                    channel_id=user_log_ch,
+                    user_id=message.from_user.id,
+                    username=message.from_user.username,
+                    display_name=first_name,
+                    referrer_id=ref_id,
+                    referrer_username=ref_uname,
+                    referrer_code=start_payload if ref_id is not None else None,
+                )
+            )
         await asyncio.gather(*tasks)
     else:
         await _send_welcome_card(
@@ -359,6 +400,33 @@ async def handle_bot_added_to_group(
         bot=getattr(event, "bot", None),
         settings=settings,
         redis_client=redis_client,
+    )
+
+
+@router.my_chat_member(ChatMemberUpdatedFilter(IS_MEMBER >> IS_NOT_MEMBER))
+async def handle_user_blocked_bot(
+    event: ChatMemberUpdated,
+    settings: Settings | None = None,
+) -> None:
+    """Log when a user blocks/stops the bot in private chat."""
+    chat_type = str(getattr(event.chat, "type", "")).lower()
+    if chat_type != "private":
+        return
+    new_status = getattr(event.new_chat_member, "status", None)
+    if new_status not in {ChatMemberStatus.KICKED, ChatMemberStatus.LEFT, "kicked", "left"}:
+        return
+    user_log_ch = getattr(settings, "user_log_channel_id", None) if settings else None
+    if not user_log_ch:
+        return
+    user_obj = getattr(event, "from_user", None)
+    if user_obj is None:
+        return
+    await send_user_blocked_log(
+        bot=getattr(event, "bot", None),
+        channel_id=user_log_ch,
+        user_id=user_obj.id,
+        username=getattr(user_obj, "username", None),
+        display_name=getattr(user_obj, "first_name", None),
     )
 
 

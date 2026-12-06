@@ -36,29 +36,29 @@ _FEATURED_PROVIDER_IDS: tuple[str, ...] = ("terabox", "youtube", "instagram", "t
 
 
 def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
-    toggle_label = "Resume Intake" if paused else "Pause Intake"
+    toggle_label = "▶️ Resume Intake" if paused else "⏸ Pause Intake"
     toggle_cb = "adm:resume" if paused else "adm:pause"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Refresh Stats", callback_data="adm:stats"),
+                InlineKeyboardButton(text="🔄 Refresh", callback_data="adm:stats"),
                 InlineKeyboardButton(text=toggle_label, callback_data=toggle_cb),
             ],
             [
-                InlineKeyboardButton(text="System & Health", callback_data="adm:system"),
-                InlineKeyboardButton(text="Queue & Jobs", callback_data="adm:queue"),
+                InlineKeyboardButton(text="🖥 System", callback_data="adm:system"),
+                InlineKeyboardButton(text="⚙️ Queue", callback_data="adm:queue"),
             ],
             [
-                InlineKeyboardButton(text="Providers", callback_data="adm:providers"),
-                InlineKeyboardButton(text="Users", callback_data="adm:users"),
+                InlineKeyboardButton(text="🌐 Providers", callback_data="adm:providers"),
+                InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
             ],
             [
-                InlineKeyboardButton(text="Referrals", callback_data="adm:referrals"),
-                InlineKeyboardButton(text="Withdrawals", callback_data="adm:withdrawals"),
+                InlineKeyboardButton(text="🎁 Referrals", callback_data="adm:referrals"),
+                InlineKeyboardButton(text="⭐ Withdrawals", callback_data="adm:withdrawals"),
             ],
             [
-                InlineKeyboardButton(text="Cache Maintenance", callback_data="adm:cache"),
-                InlineKeyboardButton(text="Cookies Health", callback_data="adm:cookies"),
+                InlineKeyboardButton(text="🧹 Cache", callback_data="adm:cache"),
+                InlineKeyboardButton(text="🍪 Cookies", callback_data="adm:cookies"),
             ],
         ]
     )

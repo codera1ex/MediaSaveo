@@ -25,10 +25,21 @@ class UserRepository:
 
     async def upsert_user(self, telegram_user_id: int, username: str | None = None) -> User:
         """Create or update a user's last_active_at timestamp."""
+        user, _ = await self.upsert_user_track_new(telegram_user_id, username=username)
+        return user
+
+    async def upsert_user_track_new(
+        self,
+        telegram_user_id: int,
+        username: str | None = None,
+    ) -> tuple[User, bool]:
+        """Create or update a user, returning (user, is_new_user)."""
         async with self._session_factory() as session:
             user = await session.get(User, telegram_user_id)
             now = datetime.now(UTC)
+            created = False
             if user is None:
+                created = True
                 user = User(
                     telegram_user_id=telegram_user_id,
                     username=username,
@@ -44,7 +55,7 @@ class UserRepository:
                 user.last_active_at = now
             await session.commit()
             await session.refresh(user)
-            return user
+            return user, created
 
     async def get_user(self, telegram_user_id: int) -> User | None:
         """Fetch a user by Telegram ID."""

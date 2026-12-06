@@ -34,6 +34,7 @@ from redis.asyncio import Redis
 
 from bot.handlers.urls import extract_http_url
 from bot.middlewares.auth_admin import is_admin_user
+from bot.services.channel_logs import send_download_log
 from bot.services.force_join import ForceJoinService
 from bot.services.job_facade import BotJobService
 from bot.ui.messages import build_channel_locked_card, build_error_card
@@ -520,6 +521,19 @@ async def _process_chosen_inline_extraction(
                 media=_build_input_media(media_type=media_kind, file_id=file_id, caption=caption),
                 reply_markup=None,
             )
+            dl_log_ch = getattr(settings, "download_log_channel_id", None) if settings else None
+            if dl_log_ch:
+                await send_download_log(
+                    bot=bot,
+                    channel_id=dl_log_ch,
+                    title=item.title,
+                    url=norm.normalized_url,
+                    user_id=chosen.from_user.id,
+                    username=getattr(chosen.from_user, "username", None),
+                    display_name=getattr(chosen.from_user, "first_name", None),
+                    source_name=source_cls.source_name,
+                    surface="Inline Chat",
+                )
     except MediaSaveoError as exc:
         with contextlib.suppress(TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter):
             await bot.edit_message_text(

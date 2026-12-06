@@ -18,6 +18,7 @@ from aiogram.types import InlineKeyboardMarkup
 
 from bot.keyboards.media import build_post_delivery_keyboard
 from bot.services.callback_store import RedisCallbackStore
+from bot.services.channel_logs import send_download_log
 from bot.services.delivery_transport import AiogramDeliveryTransport
 from core.cache.media_cache import TwoTierMediaCache
 from core.config import get_settings
@@ -113,6 +114,7 @@ async def process_media_task(
     stale_max_age_seconds: float = DEFAULT_STALE_MAX_AGE_SECONDS,
     singleflight_lock_ttl_seconds: int = 120,
     singleflight_wait_seconds: float = 15.0,
+    download_log_channel_id: int | None = None,
 ) -> None:
     """Execute a single download -> FFmpeg -> delivery job with guaranteed zero-retention purge."""
     job_uuid = UUID(task.job_id)
@@ -840,6 +842,19 @@ async def process_media_task(
         await _schedule_safety_autodelete()
         await _purge_job_records()
         await _emit("Completed", title=item_title, percent=100.0, completed=True)
+        if download_log_channel_id and bot is not None:
+            _spawn_bg(
+                send_download_log(
+                    bot=bot,
+                    channel_id=download_log_channel_id,
+                    title=item_title,
+                    url=normalized_url,
+                    user_id=task.user_id,
+                    source_name=classification.source_name,
+                    surface="Group" if task.chat_id < 0 else "Bot DM",
+                    chat_id=task.chat_id,
+                )
+            )
         exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
         rounded_db_ms = round(db_ms, 2)
         rounded_dl_ms = round(download_ms, 2)
@@ -1039,6 +1054,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 stale_max_age_seconds=float(settings.stale_request_max_age_seconds),
                 singleflight_lock_ttl_seconds=settings.singleflight_lock_ttl_seconds,
                 singleflight_wait_seconds=settings.singleflight_wait_seconds,
+                download_log_channel_id=settings.download_log_channel_id,
             )
 
     def _log_task_done(done_task: asyncio.Task[None]) -> None:
