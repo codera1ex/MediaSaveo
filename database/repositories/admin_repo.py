@@ -169,15 +169,72 @@ class AdminRepository:
             return int(count or 0)
 
     async def get_referral_summary(self) -> dict[str, int]:
-        """Return aggregate referral counts across users."""
-        from database.models import ReferralEvent, User
+        """Return aggregate verified/pending referral counts and withdrawal totals."""
+        from database.models import ReferralEvent, StarWithdrawal, User
 
         async with self._session_factory() as session:
-            total_referrals = await session.scalar(select(func.count(ReferralEvent.id)))
+            verified_referrals = await session.scalar(
+                select(func.count(ReferralEvent.id)).where(ReferralEvent.status == "verified")
+            )
+            pending_referrals = await session.scalar(
+                select(func.count(ReferralEvent.id)).where(ReferralEvent.status == "pending")
+            )
             active_referrers = await session.scalar(
                 select(func.count(User.telegram_user_id)).where(User.referral_count > 0)
             )
+            total_stars = await session.scalar(
+                select(func.coalesce(func.sum(User.star_balance), 0))
+            )
+            pending_wd = await session.scalar(
+                select(func.count(StarWithdrawal.id)).where(StarWithdrawal.status == "pending")
+            )
             return {
-                "total_referrals": int(total_referrals or 0),
+                "total_referrals": int(verified_referrals or 0),
+                "pending_referrals": int(pending_referrals or 0),
                 "active_referrers": int(active_referrers or 0),
+                "total_star_balance": int(total_stars or 0),
+                "pending_withdrawals": int(pending_wd or 0),
             }
+
+    async def list_star_withdrawals(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 10,
+    ) -> list[Any]:
+        """List star withdrawal requests ordered by newest first."""
+        from database.models import StarWithdrawal
+
+        async with self._session_factory() as session:
+            stmt = select(StarWithdrawal).order_by(StarWithdrawal.created_at.desc()).limit(limit)
+            if status is not None:
+                stmt = stmt.where(StarWithdrawal.status == status)
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
+
+    async def resolve_star_withdrawal(
+        self,
+        *,
+        withdrawal_id: int,
+        approve: bool,
+        admin_user_id: int,
+    ) -> tuple[bool, Any]:
+        """Approve or reject a pending star withdrawal (refunding stars on reject)."""
+        from datetime import UTC, datetime
+
+        from database.models import StarWithdrawal, User
+
+        async with self._session_factory() as session:
+            wd = await session.get(StarWithdrawal, withdrawal_id)
+            if wd is None or wd.status != "pending":
+                return False, wd
+            wd.status = "approved" if approve else "rejected"
+            wd.reviewed_by_admin_id = admin_user_id
+            wd.reviewed_at = datetime.now(UTC)
+            if not approve:
+                user = await session.get(User, wd.user_id)
+                if user is not None:
+                    user.star_balance = int(user.star_balance or 0) + int(wd.amount_stars)
+            await session.commit()
+            await session.refresh(wd)
+            return True, wd

@@ -9,7 +9,14 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
 from bot.handlers.admin import handle_admin_callback, handle_admin_referrals
-from bot.handlers.start_help import handle_menu_callback, handle_referral, handle_start
+from bot.handlers.start_help import (
+    handle_force_join_verify,
+    handle_group_mention,
+    handle_menu_callback,
+    handle_referral,
+    handle_start,
+    handle_withdraw,
+)
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.visuals import clear_visual_caches, send_visual_card
 
@@ -100,7 +107,9 @@ async def test_start_referral_attribution_and_referral_views() -> None:
             "referral_code": "ref_a1b2c3d4",
             "referral_count": 3,
             "referral_bonus_quota": 3,
+            "star_balance": 6,
             "referred_by_user_id": None,
+            "pending_withdrawals": 0,
         }
     )
 
@@ -119,16 +128,17 @@ async def test_start_referral_attribution_and_referral_views() -> None:
     user_repo.attribute_referral.assert_awaited_once_with(
         referred_user_id=202,
         referral_code="ref_referrer1",
+        verify_now=True,
     )
     caption = msg.answer_photo.call_args.kwargs["caption"]
-    assert "Referral invite applied" in caption
+    assert "Referral verified" in caption
 
     # /referral command renders personal link & count
     await handle_referral(msg, user_repo=user_repo)
     ref_text = msg.answer.call_args.kwargs["text"]
     assert "https://t.me/mediasaveo_test_bot?start=ref_a1b2c3d4" in ref_text
     assert "Friends Invited: <b>3</b>" in ref_text
-    assert "+6" in ref_text
+    assert "6 ⭐" in ref_text
 
     # menu:referral callback edits cleanly
     cb_msg = MagicMock(spec=Message)
@@ -187,7 +197,7 @@ async def test_admin_referral_overview_command_and_callback() -> None:
     admin_msg.edit_text = AsyncMock()
 
     await handle_admin_referrals(admin_msg, admin_repo=admin_repo, user_repo=user_repo)
-    assert "Total Referrals: <b>12</b>" in admin_msg.answer.call_args.args[0]
+    assert "Verified Referrals: <b>12</b>" in admin_msg.answer.call_args.args[0]
     assert "top_ref" in admin_msg.answer.call_args.args[0]
 
     cb = MagicMock(spec=CallbackQuery)
@@ -199,6 +209,125 @@ async def test_admin_referral_overview_command_and_callback() -> None:
     assert "Referral Overview" in admin_msg.edit_text.call_args.args[0]
 
 
+@pytest.mark.asyncio
+async def test_group_mention_activates_welcome_banner() -> None:
+    clear_visual_caches()
+    bot = MagicMock()
+    bot.get_me = AsyncMock(return_value=SimpleNamespace(username="mediasaveo_test_bot"))
+
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=10, first_name="Sam")
+    msg.chat = SimpleNamespace(id=-100123, type="supergroup")
+    msg.text = "Hey @mediasaveo_test_bot help!"
+    msg.caption = None
+    msg.bot = bot
+    msg.answer_photo = AsyncMock()
+    msg.answer = AsyncMock()
+
+    await handle_group_mention(msg)
+    msg.answer_photo.assert_awaited_once()
+    assert "Media Saveo Bot" in msg.answer_photo.call_args.kwargs["caption"]
+
+    # Unrelated group message does not trigger a response
+    msg.answer_photo.reset_mock()
+    msg.text = "just chatting here"
+    await handle_group_mention(msg)
+    msg.answer_photo.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_referral_force_join_pending_until_verify_then_dual_confirmation() -> None:
+    clear_visual_caches()
+    fj = MagicMock()
+    fj.is_enabled = True
+    fj.invalidate = AsyncMock()
+    fj.check_membership = AsyncMock(return_value=False)
+
+    user_repo = MagicMock()
+    user_repo.upsert_user = AsyncMock()
+    user_repo.attribute_referral = AsyncMock(return_value=(True, "pending"))
+    user_repo.complete_pending_referral = AsyncMock(return_value=(True, 1001, 2))
+
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=2002, first_name="Zoe", username="zoe")
+    msg.chat = SimpleNamespace(id=2002, type="private")
+    msg.text = "/start ref_1001"
+    msg.bot = bot
+    msg.answer_photo = AsyncMock()
+    msg.answer = AsyncMock()
+
+    await handle_start(msg, user_repo=user_repo, force_join_service=fj)
+    user_repo.attribute_referral.assert_awaited_once_with(
+        referred_user_id=2002,
+        referral_code="ref_1001",
+        verify_now=False,
+    )
+    assert "join our channel" in msg.answer_photo.call_args.kwargs["caption"].lower()
+    bot.send_message.assert_not_awaited()
+
+    # Now user joins channel and taps Verify -> dual confirmation!
+    fj.check_membership = AsyncMock(return_value=True)
+    cb_msg = MagicMock(spec=Message)
+    cb_msg.edit_text = AsyncMock()
+    cb = MagicMock(spec=CallbackQuery)
+    cb.from_user = SimpleNamespace(id=2002, first_name="Zoe")
+    cb.bot = bot
+    cb.message = cb_msg
+    cb.answer = AsyncMock()
+
+    await handle_force_join_verify(cb, force_join_service=fj, user_repo=user_repo)
+    bot.send_message.assert_awaited_once()
+    assert bot.send_message.call_args.kwargs["chat_id"] == 1001
+    assert "+2 ⭐" in bot.send_message.call_args.kwargs["text"]
+    assert "+2 ⭐" in cb_msg.edit_text.call_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_star_withdrawal_and_admin_approval() -> None:
+    user_repo = MagicMock()
+    user_repo.create_star_withdrawal = AsyncMock(
+        return_value=(True, "Withdrawal request #5 for 15 stars submitted.", None)
+    )
+    msg = MagicMock(spec=Message)
+    msg.from_user = SimpleNamespace(id=3003)
+    msg.text = "/withdraw 15"
+    msg.answer = AsyncMock()
+
+    await handle_withdraw(msg, user_repo=user_repo)
+    assert "15 stars submitted" in msg.answer.call_args.args[0]
+
+    # Admin approves withdrawal #5
+    wd = SimpleNamespace(id=5, user_id=3003, amount_stars=15, status="approved")
+    admin_repo = MagicMock()
+    admin_repo.resolve_star_withdrawal = AsyncMock(return_value=(True, wd))
+    admin_repo.record_audit_log = AsyncMock()
+    admin_repo.list_star_withdrawals = AsyncMock(return_value=[])
+
+    bot = MagicMock()
+    bot.send_message = AsyncMock()
+    admin_msg = MagicMock(spec=Message)
+    admin_msg.edit_text = AsyncMock()
+
+    cb = MagicMock(spec=CallbackQuery)
+    cb.from_user = SimpleNamespace(id=111)
+    cb.bot = bot
+    cb.message = admin_msg
+    cb.answer = AsyncMock()
+    cb.data = "adm:wd_approve:5"
+
+    await handle_admin_callback(cb, admin_repo=admin_repo)
+    admin_repo.resolve_star_withdrawal.assert_awaited_once_with(
+        withdrawal_id=5,
+        approve=True,
+        admin_user_id=111,
+    )
+    bot.send_message.assert_awaited_once()
+    assert "Approved" in bot.send_message.call_args.kwargs["text"]
+
+
 def test_alembic_single_head_includes_referral_migration() -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
@@ -206,4 +335,4 @@ def test_alembic_single_head_includes_referral_migration() -> None:
     cfg = Config("alembic.ini")
     script = ScriptDirectory.from_config(cfg)
     heads = script.get_heads()
-    assert heads == ["20261206_0002"]
+    assert heads == ["20261206_0003"]

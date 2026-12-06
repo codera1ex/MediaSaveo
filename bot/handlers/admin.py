@@ -53,9 +53,10 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text="Referrals", callback_data="adm:referrals"),
-                InlineKeyboardButton(text="Cache Maintenance", callback_data="adm:cache"),
+                InlineKeyboardButton(text="Withdrawals", callback_data="adm:withdrawals"),
             ],
             [
+                InlineKeyboardButton(text="Cache Maintenance", callback_data="adm:cache"),
                 InlineKeyboardButton(text="Cookies Health", callback_data="adm:cookies"),
             ],
         ]
@@ -329,8 +330,11 @@ async def _render_referrals_panel(
         "🎁 <b>Referral Overview</b>",
         "",
         "<blockquote>",
-        f"• Total Referrals: <b>{summary.get('total_referrals', 0)}</b>",
+        f"• Verified Referrals: <b>{summary.get('total_referrals', 0)}</b>",
+        f"• Pending (Force-Join): <b>{summary.get('pending_referrals', 0)}</b>",
         f"• Active Referrers: <b>{summary.get('active_referrers', 0)}</b>",
+        f"• Total User Stars: <b>{summary.get('total_star_balance', 0)} ⭐</b>",
+        f"• Pending Withdrawals: <b>{summary.get('pending_withdrawals', 0)}</b>",
     ]
     if top:
         lines.append("")
@@ -339,18 +343,62 @@ async def _render_referrals_panel(
             uname = f"@{escape(u.username)}" if u.username else "no-username"
             lines.append(
                 f"• <code>{u.telegram_user_id}</code> ({uname}) — "
-                f"<b>{getattr(u, 'referral_count', 0)}</b> invites"
+                f"<b>{getattr(u, 'referral_count', 0)}</b> refs · "
+                f"<b>{getattr(u, 'star_balance', 0)} ⭐</b>"
             )
     lines.append("</blockquote>")
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
+                InlineKeyboardButton(text="Withdrawals", callback_data="adm:withdrawals"),
                 InlineKeyboardButton(text="Refresh", callback_data="adm:referrals"),
-                InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
-            ]
+            ],
+            [InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats")],
         ]
     )
     return "\n".join(lines), kb
+
+
+async def _render_withdrawals_panel(
+    admin_repo: AdminRepository | None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    pending: list[object] = []
+    if admin_repo is not None:
+        fn = getattr(admin_repo, "list_star_withdrawals", None)
+        if callable(fn):
+            res = fn(status="pending", limit=5)
+            pending = await res if inspect.isawaitable(res) else list(res)
+
+    lines = ["⭐ <b>Star Withdrawal Requests</b>", "", "<blockquote>"]
+    buttons: list[list[InlineKeyboardButton]] = []
+    if not pending:
+        lines.append("✅ No pending star withdrawal requests.")
+    else:
+        for wd in pending:
+            wd_id = getattr(wd, "id", 0)
+            uid = getattr(wd, "user_id", 0)
+            amt = getattr(wd, "amount_stars", 0)
+            lines.append(f"• <code>#{wd_id}</code> · user <code>{uid}</code> · <b>{amt} ⭐</b>")
+            buttons.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"Approve #{wd_id} ({amt}⭐)",
+                        callback_data=f"adm:wd_approve:{wd_id}",
+                    ),
+                    InlineKeyboardButton(
+                        text=f"Reject #{wd_id}",
+                        callback_data=f"adm:wd_reject:{wd_id}",
+                    ),
+                ]
+            )
+    lines.append("</blockquote>")
+    buttons.append(
+        [
+            InlineKeyboardButton(text="Refresh", callback_data="adm:withdrawals"),
+            InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 async def _count_safe_cache_keys(redis_client: Redis | None) -> dict[str, int]:
@@ -452,6 +500,16 @@ async def handle_admin_referrals(
 ) -> None:
     """Display aggregate referral counts and top referrers."""
     card, kb = await _render_referrals_panel(admin_repo, user_repo)
+    await message.answer(card, reply_markup=kb)
+
+
+@router.message(Command("withdrawals"))
+async def handle_admin_withdrawals(
+    message: Message,
+    admin_repo: AdminRepository | None = None,
+) -> None:
+    """Display pending star withdrawal requests with approve/reject buttons."""
+    card, kb = await _render_withdrawals_panel(admin_repo)
     await message.answer(card, reply_markup=kb)
 
 
@@ -1092,6 +1150,49 @@ async def handle_admin_callback(
         await safe_edit_message(callback.message, card, reply_markup=kb)
         with contextlib.suppress(TelegramBadRequest):
             await callback.answer()
+        return
+
+    if action == "withdrawals":
+        card, kb = await _render_withdrawals_panel(admin_repo)
+        await safe_edit_message(callback.message, card, reply_markup=kb)
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.answer()
+        return
+
+    if action.startswith(("wd_approve:", "wd_reject:")):
+        approve = action.startswith("wd_approve:")
+        raw_wd_id = action.split(":", 1)[1]
+        if raw_wd_id.isdigit() and admin_repo is not None:
+            wd_id = int(raw_wd_id)
+            ok, wd = await admin_repo.resolve_star_withdrawal(
+                withdrawal_id=wd_id,
+                approve=approve,
+                admin_user_id=uid,
+            )
+            if ok:
+                await admin_repo.record_audit_log(
+                    admin_user_id=uid,
+                    command="cb:wd_approve" if approve else "cb:wd_reject",
+                    payload={"withdrawal_id": wd_id, "approved": approve},
+                )
+                bot = callback.bot
+                if bot is not None and wd is not None:
+                    status_word = "Approved" if approve else "Rejected (stars refunded)"
+                    with contextlib.suppress(Exception):
+                        await bot.send_message(
+                            chat_id=wd.user_id,
+                            text=(
+                                f"⭐ <b>Withdrawal #{wd_id} {status_word}</b>\n"
+                                f"Amount: <b>{wd.amount_stars} ⭐</b>"
+                            ),
+                        )
+                with contextlib.suppress(TelegramBadRequest):
+                    await callback.answer("Approved" if approve else "Rejected & refunded")
+            else:
+                with contextlib.suppress(TelegramBadRequest):
+                    await callback.answer("Request already processed or missing.", show_alert=True)
+        card, kb = await _render_withdrawals_panel(admin_repo)
+        await safe_edit_message(callback.message, card, reply_markup=kb)
         return
 
     if action.startswith(("user_ban:", "user_unban:")):

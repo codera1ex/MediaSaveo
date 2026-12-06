@@ -50,6 +50,9 @@ class User(Base):
     referral_bonus_quota: Mapped[int] = mapped_column(
         Integer, default=0, server_default="0", nullable=False
     )
+    star_balance: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
@@ -221,6 +224,36 @@ class ReferralEvent(Base):
         unique=True,
     )
     referral_code: Mapped[str] = mapped_column(String(32), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default="verified", server_default="verified", nullable=False
+    )
+    stars_awarded: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
+
+
+class StarWithdrawal(Base):
+    """DB-backed star withdrawal request (minimum 15 stars, unlimited balance)."""
+
+    __tablename__ = "star_withdrawals"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("users.telegram_user_id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    amount_stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(24), default="pending", server_default="pending", nullable=False, index=True
+    )
+    reviewed_by_admin_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

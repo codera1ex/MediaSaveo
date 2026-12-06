@@ -1,4 +1,4 @@
-"""/start, /help, /referral, group welcome banner, Force-Join verify, and menu callbacks."""
+"""/start, /help, /referral, /withdraw, group @mention, Force-Join verify, and menu callbacks."""
 
 import asyncio
 import contextlib
@@ -40,7 +40,7 @@ from bot.ui.visuals import (
     send_visual_card,
 )
 from core.config import Settings
-from database.repositories.user_repo import UserRepository
+from database.repositories.user_repo import STARS_PER_REFERRAL, UserRepository
 
 router = Router(name="start_help")
 
@@ -144,18 +144,73 @@ async def _maybe_send_admin_start_alert(
     )
 
 
+async def _notify_referrer_verified(
+    *,
+    bot: Bot | None,
+    referrer_id: int | None,
+    referred_user_id: int,
+    stars: int = STARS_PER_REFERRAL,
+) -> None:
+    """Send confirmation to the referrer when a referred user passes verification."""
+    if bot is None or not referrer_id or stars <= 0:
+        return
+    send_fn = getattr(bot, "send_message", None)
+    if not callable(send_fn):
+        return
+    text = (
+        "🎉 <b>Referral Verified!</b>\n\n"
+        f"<blockquote>User <code>{referred_user_id}</code> joined and verified.\n"
+        f"<b>+{stars} ⭐</b> added to your balance.</blockquote>"
+    )
+    await send_with_flood_guard(
+        lambda: send_fn(chat_id=referrer_id, text=text),
+        scope="referral_verified",
+        chat_id=referrer_id,
+        retry_once=False,
+    )
+
+
+async def _try_attribute_referral(
+    *,
+    user_repo: UserRepository,
+    referred_user_id: int,
+    referral_code: str,
+    verify_now: bool,
+) -> tuple[bool, str]:
+    attr_fn = getattr(user_repo, "attribute_referral", None)
+    if not callable(attr_fn):
+        return False, "unsupported"
+    try:
+        res = attr_fn(
+            referred_user_id=referred_user_id,
+            referral_code=referral_code,
+            verify_now=verify_now,
+        )
+    except TypeError:
+        res = attr_fn(
+            referred_user_id=referred_user_id,
+            referral_code=referral_code,
+        )
+    outcome = await res if inspect.isawaitable(res) else res
+    if isinstance(outcome, tuple) and len(outcome) == 2:
+        return bool(outcome[0]), str(outcome[1])
+    return False, "error"
+
+
 @router.message(CommandStart())
 async def handle_start(
     message: Message,
     user_repo: UserRepository | None = None,
     settings: Settings | None = None,
     redis_client: Redis | None = None,
+    force_join_service: ForceJoinService | None = None,
 ) -> None:
-    """Greet user, register/update profile, attribute referral deep links, and send banner."""
+    """Greet user, register profile, attribute referral deep links, and send banner."""
     first_name: str | None = None
     is_group = str(getattr(message.chat, "type", "")).lower() in _GROUP_CHAT_TYPES
     bot = getattr(message, "bot", None)
-    attributed = False
+    ref_status: str | None = None
+    verified_referrer_id: int | None = None
 
     if message.from_user is not None:
         first_name = message.from_user.first_name
@@ -166,27 +221,50 @@ async def handle_start(
             )
             ref_code = _extract_start_payload(getattr(message, "text", None))
             if ref_code and not is_group:
-                attr_fn = getattr(user_repo, "attribute_referral", None)
-                if callable(attr_fn):
-                    with contextlib.suppress(Exception):
-                        res = attr_fn(
-                            referred_user_id=message.from_user.id,
-                            referral_code=ref_code,
-                        )
-                        outcome = await res if inspect.isawaitable(res) else res
-                        if isinstance(outcome, tuple) and len(outcome) == 2 and outcome[0] is True:
-                            attributed = True
+                verify_now = True
+                if force_join_service is not None and force_join_service.is_enabled:
+                    verify_now = (
+                        await force_join_service.check_membership(bot, message.from_user.id)
+                        if bot is not None
+                        else False
+                    )
+                with contextlib.suppress(Exception):
+                    ok, status = await _try_attribute_referral(
+                        user_repo=user_repo,
+                        referred_user_id=message.from_user.id,
+                        referral_code=ref_code,
+                        verify_now=verify_now,
+                    )
+                    if ok:
+                        ref_status = status
+                        if status == "attributed":
+                            stats_fn = getattr(user_repo, "get_referral_stats", None)
+                            if callable(stats_fn):
+                                st_res = stats_fn(message.from_user.id)
+                                st = await st_res if inspect.isawaitable(st_res) else st_res
+                                if isinstance(st, dict):
+                                    raw_rid = st.get("referred_by_user_id")
+                                    if isinstance(raw_rid, int):
+                                        verified_referrer_id = raw_rid
 
     if not is_group:
         welcome_sticker = getattr(settings, "sticker_welcome_id", None) if settings else None
         await send_optional_sticker(bot, chat_id=message.chat.id, sticker_id=welcome_sticker)
 
     caption = build_start_message(first_name)
-    if attributed and len(caption) + 60 <= 1024:
-        caption = f"{caption}\n\n🎁 <i>Referral invite applied — welcome!</i>"
+    if ref_status == "attributed" and len(caption) + 72 <= 1024:
+        caption = (
+            f"{caption}\n\n"
+            f"🎁 <i>Referral verified! Your inviter earned +{STARS_PER_REFERRAL} ⭐.</i>"
+        )
+    elif ref_status == "pending" and len(caption) + 84 <= 1024:
+        caption = (
+            f"{caption}\n\n"
+            "⏳ <i>Referral linked — join our channel to verify &amp; award +2 ⭐!</i>"
+        )
 
     if message.from_user is not None and not is_group:
-        await asyncio.gather(
+        tasks: list[Any] = [
             _maybe_send_admin_start_alert(
                 bot=bot,
                 settings=settings,
@@ -203,7 +281,16 @@ async def handle_start(
                 settings=settings,
                 redis_client=redis_client,
             ),
-        )
+        ]
+        if verified_referrer_id is not None:
+            tasks.append(
+                _notify_referrer_verified(
+                    bot=bot,
+                    referrer_id=verified_referrer_id,
+                    referred_user_id=message.from_user.id,
+                )
+            )
+        await asyncio.gather(*tasks)
     else:
         await _send_welcome_card(
             chat_id=message.chat.id,
@@ -244,6 +331,37 @@ async def handle_bot_added_to_group(
     )
 
 
+@router.message(
+    F.chat.type.in_({"group", "supergroup"}),
+    ~F.text.startswith("/"),
+    ~(F.text.contains("://") | F.caption.contains("://")),
+)
+async def handle_group_mention(
+    message: Message,
+    settings: Settings | None = None,
+    redis_client: Redis | None = None,
+) -> None:
+    """Activate cleanly when a user tags @botusername in a group without a URL."""
+    bot = getattr(message, "bot", None)
+    bot_username = await _resolve_bot_username(bot)
+    if not bot_username:
+        return
+    raw = (message.text or message.caption or "").lower()
+    if f"@{bot_username.lower()}" not in raw:
+        return
+
+    first_name = message.from_user.first_name if message.from_user else None
+    await _send_welcome_card(
+        chat_id=message.chat.id,
+        caption=build_start_message(first_name),
+        reply_markup=build_start_keyboard(),
+        message=message,
+        bot=bot,
+        settings=settings,
+        redis_client=redis_client,
+    )
+
+
 @router.message(Command("help"))
 async def handle_help(
     message: Message,
@@ -278,6 +396,8 @@ async def _build_referral_view(
             "referral_code": f"ref_{user_id or 0}",
             "referral_count": 0,
             "referral_bonus_quota": 0,
+            "star_balance": 0,
+            "pending_withdrawals": 0,
         }
     )
     code = str(stats.get("referral_code") or f"ref_{user_id or 0}")
@@ -288,6 +408,8 @@ async def _build_referral_view(
         referral_code=code,
         referral_count=int(stats.get("referral_count", 0)),
         referral_bonus_quota=int(stats.get("referral_bonus_quota", 0)),
+        star_balance=int(stats.get("star_balance", 0)),
+        pending_withdrawals=int(stats.get("pending_withdrawals", 0)),
         invite_link=invite_link,
         per_ref_bonus=per_ref,
     )
@@ -300,7 +422,7 @@ async def handle_referral(
     user_repo: UserRepository | None = None,
     settings: Settings | None = None,
 ) -> None:
-    """Display personal referral link, count, and bonus quota."""
+    """Display personal referral link, stars balance, and withdrawal button."""
     uid = message.from_user.id if message.from_user else None
     text, markup = await _build_referral_view(
         user_id=uid,
@@ -311,12 +433,69 @@ async def handle_referral(
     await message.answer(text=text, reply_markup=markup)
 
 
+@router.message(Command("withdraw"))
+async def handle_withdraw(
+    message: Message,
+    user_repo: UserRepository | None = None,
+) -> None:
+    """Submit a star withdrawal request (minimum 15 stars)."""
+    if message.from_user is None or user_repo is None:
+        await message.answer("⚠️ Withdrawal service unavailable.")
+        return
+    parts = (message.text or "").strip().split(maxsplit=1)
+    amount: int | None = None
+    if len(parts) > 1 and parts[1].strip():
+        if not parts[1].strip().isdigit():
+            await message.answer("⚠️ Usage: <code>/withdraw [amount]</code> (min 15 ⭐)")
+            return
+        amount = int(parts[1].strip())
+
+    ok, detail, _ = await user_repo.create_star_withdrawal(
+        user_id=message.from_user.id,
+        amount_stars=amount,
+    )
+    icon = "✅" if ok else "⚠️"
+    await message.answer(
+        f"{icon} <b>Star Withdrawal</b>\n\n<blockquote>{escape(detail)}</blockquote>"
+    )
+
+
+@router.callback_query(F.data == "ref:withdraw")
+async def handle_referral_withdraw_callback(
+    callback: CallbackQuery,
+    user_repo: UserRepository | None = None,
+    settings: Settings | None = None,
+) -> None:
+    """Create a star withdrawal request from the Invite & Earn card."""
+    if callback.from_user is None or user_repo is None:
+        with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
+            await callback.answer("Withdrawal unavailable.", show_alert=True)
+        return
+
+    ok, detail, _ = await user_repo.create_star_withdrawal(
+        user_id=callback.from_user.id,
+        amount_stars=None,
+    )
+    with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
+        await callback.answer(detail, show_alert=not ok)
+
+    if ok and isinstance(callback.message, Message):
+        text, markup = await _build_referral_view(
+            user_id=callback.from_user.id,
+            bot=callback.bot,
+            user_repo=user_repo,
+            settings=settings,
+        )
+        await safe_edit_message(callback.message, text, reply_markup=markup)
+
+
 @router.callback_query(F.data == "fj:verify")
 async def handle_force_join_verify(
     callback: CallbackQuery,
     force_join_service: ForceJoinService | None = None,
+    user_repo: UserRepository | None = None,
 ) -> None:
-    """Re-verify channel membership on 'I Joined' button click."""
+    """Re-verify channel membership on 'I Joined' click and complete pending referrals."""
     if callback.from_user is None or callback.bot is None:
         with contextlib.suppress(TelegramBadRequest, TelegramRetryAfter):
             await callback.answer("Verification unavailable.", show_alert=True)
@@ -340,11 +519,30 @@ async def handle_force_join_verify(
             )
         return
 
+    referral_verified_msg = ""
+    if user_repo is not None:
+        complete_fn = getattr(user_repo, "complete_pending_referral", None)
+        if callable(complete_fn):
+            with contextlib.suppress(Exception):
+                res = complete_fn(referred_user_id=callback.from_user.id)
+                outcome = await res if inspect.isawaitable(res) else res
+                if isinstance(outcome, tuple) and len(outcome) == 3 and outcome[0] is True:
+                    _, referrer_id, stars = outcome
+                    await _notify_referrer_verified(
+                        bot=callback.bot,
+                        referrer_id=referrer_id,
+                        referred_user_id=callback.from_user.id,
+                        stars=int(stars),
+                    )
+                    referral_verified_msg = (
+                        f"\n\n🎁 <i>Referral verified! Your inviter earned +{stars} ⭐.</i>"
+                    )
+
     if isinstance(callback.message, Message):
         first_name = callback.from_user.first_name
         await safe_edit_message(
             callback.message,
-            build_start_message(first_name),
+            f"{build_start_message(first_name)}{referral_verified_msg}",
             reply_markup=build_start_keyboard(),
             as_kwarg=True,
         )

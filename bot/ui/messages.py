@@ -18,61 +18,45 @@ def format_duration(seconds: int | None) -> str:
 
 
 def build_start_message(first_name: str | None = None) -> str:
-    """Build the dark-matte glassmorphic welcome card."""
+    """Build a short, point-to-point welcome card."""
     greeting = f"Hey <b>{escape(first_name)}</b>" if first_name else "Welcome"
     return (
-        "<b>Media Saveo Bot</b>  ·  <code>HD Engine</code>\n"
-        f"{greeting} — drop any public media link and receive clean video, audio, or files.\n\n"
+        "<b>Media Saveo Bot</b>\n"
+        f"{greeting} — send any public link to download video, audio, or files.\n\n"
         "<blockquote>"
-        "<b>Supported Platforms</b>\n"
-        "• YouTube, Shorts, Reels &amp; TikTok\n"
-        "• Instagram, X (Twitter) &amp; Pinterest\n"
-        "• TeraBox (<code>1h auto-delete</code>) &amp; Direct Links"
-        "</blockquote>\n\n"
-        "<blockquote>"
-        "<b>Quick Actions</b>\n"
-        "<code>Paste URL</code> — Choose quality &amp; format\n"
-        "<code>/audio &lt;url&gt;</code> — Fast MP3 audio extraction\n"
-        "<code>/status</code> — Check your active queue"
+        "• <code>&lt;url&gt;</code> — Pick quality &amp; download\n"
+        "• <code>/audio &lt;url&gt;</code> — Fast MP3 audio\n"
+        "• <code>/referral</code> — Earn <b>2 ⭐</b> per invite\n"
+        "• <code>/status</code> — Active queue"
         "</blockquote>"
     )
 
 
 def build_help_message() -> str:
-    """Build the scannable command & workflow guide card."""
+    """Build a short, point-to-point command guide."""
     return (
-        "<b>Help &amp; Usage</b>  ·  <code>Media Saveo</code>\n\n"
+        "<b>Help &amp; Usage</b>\n\n"
         "<blockquote>"
-        "<b>Media Extraction</b>\n"
-        "• <code>&lt;url&gt;</code> — Auto-detect &amp; pick quality\n"
-        "• <code>/dl &lt;url&gt;</code> — Force link extraction\n"
-        "• <code>/audio &lt;url&gt;</code> — Extract MP3 audio\n"
-        "• <code>/status</code> — View active jobs\n"
-        "• <code>/cancel</code> — Cancel active jobs"
+        "• <code>&lt;url&gt;</code> — Download media\n"
+        "• <code>/audio &lt;url&gt;</code> — MP3 audio\n"
+        "• <code>/referral</code> — Invite &amp; earn stars\n"
+        "• <code>/status</code> / <code>/cancel</code> — Queue control"
         "</blockquote>\n\n"
         "<blockquote>"
-        "<b>Limits &amp; Retention</b>\n"
-        "• Max file size: <code>2 GB</code> (standard up to <code>50 MB</code>)\n"
-        "• Public links only — TeraBox auto-deletes after <code>1 hour</code>"
+        "• Max file size: <code>2 GB</code>\n"
+        "• TeraBox files auto-delete in <code>1 hour</code>"
         "</blockquote>"
     )
 
 
 def build_limits_message() -> str:
-    """Build the limits & delivery rules card."""
+    """Build a short, point-to-point limits card."""
     return (
-        "<b>Limits &amp; Delivery Rules</b>  ·  <code>Runtime</code>\n\n"
+        "<b>Limits &amp; Rules</b>\n\n"
         "<blockquote>"
-        "<b>Transfer &amp; Queue</b>\n"
-        "• Standard Bot API delivery up to <b>50 MB</b>\n"
-        "• Large MTProto files up to <b>2 GB</b>\n"
-        "• Up to <b>2</b> concurrent active jobs per user\n"
-        "• Multi-item links use paginated selection"
-        "</blockquote>\n\n"
-        "<blockquote>"
-        "<b>Retention</b>\n"
-        "• Zero-retention temp files wiped after delivery\n"
-        "• TeraBox files auto-delete in chat after <b>1 hour</b>"
+        "• Bot API: up to <b>50 MB</b> · MTProto: up to <b>2 GB</b>\n"
+        "• Active jobs: <b>2</b> per user\n"
+        "• TeraBox auto-delete: <b>1 hour</b>"
         "</blockquote>"
     )
 
@@ -168,22 +152,31 @@ def build_referral_card(
     referral_code: str,
     referral_count: int,
     referral_bonus_quota: int,
+    star_balance: int = 0,
+    pending_withdrawals: int = 0,
     invite_link: str | None = None,
     per_ref_bonus: int = 2,
 ) -> str:
-    """Build the personal referral & quota boost card."""
+    """Build the personal referral, stars balance, and withdrawal card."""
     boost = max(0, referral_bonus_quota) * max(0, per_ref_bonus)
     link_block = (
-        f"🔗 <b>Your Invite Link</b>\n<code>{escape(invite_link)}</code>"
+        f"🔗 <code>{escape(invite_link)}</code>"
         if invite_link
-        else f"🏷 <b>Your Referral Code</b>\n<code>{escape(referral_code)}</code>"
+        else f"🏷 Code: <code>{escape(referral_code)}</code>"
+    )
+    pending_line = (
+        f"\n• Pending Withdrawals: <b>{pending_withdrawals}</b>"
+        if pending_withdrawals > 0
+        else ""
     )
     return (
-        "🎁 <b>Invite &amp; Earn</b>  ·  <code>Referral Program</code>\n\n"
+        "🎁 <b>Invite &amp; Earn Stars</b>\n\n"
         "<blockquote>"
         f"• Friends Invited: <b>{referral_count}</b>\n"
-        f"• Rate-Limit Boost: <b>+{boost}</b> req/min"
+        f"• Star Balance: <b>{star_balance} ⭐</b> (Unlimited)\n"
+        f"• Reward: <b>1 Ref = 2 ⭐</b> · Min Withdraw: <b>15 ⭐</b>\n"
+        f"• Speed Boost: <b>+{boost}</b> req/min{pending_line}"
         "</blockquote>\n\n"
         f"<blockquote>{link_block}</blockquote>\n"
-        "<i>Share your link — each new user who joins gives you extra speed quota.</i>"
+        "<i>Stars credit once your friend joins the required channel. Use /withdraw to redeem.</i>"
     )

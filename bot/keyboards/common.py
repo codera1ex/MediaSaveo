@@ -58,7 +58,7 @@ def build_status_keyboard() -> InlineKeyboardMarkup:
 
 
 def build_referral_keyboard(invite_link: str | None = None) -> InlineKeyboardMarkup:
-    """Build navigation keyboard for referral / invite view."""
+    """Build navigation keyboard for referral / stars / withdraw view."""
     rows: list[list[InlineKeyboardButton]] = []
     if invite_link:
         share_url = (
@@ -66,6 +66,7 @@ def build_referral_keyboard(invite_link: str | None = None) -> InlineKeyboardMar
             "&text=Download%20videos%20and%20audio%20fast%20with%20Media%20Saveo!"
         )
         rows.append([InlineKeyboardButton(text="Share Invite Link", url=share_url)])
+    rows.append([InlineKeyboardButton(text="Withdraw (15+ ⭐)", callback_data="ref:withdraw")])
     rows.append(
         [
             InlineKeyboardButton(text="Refresh", callback_data="menu:referral"),

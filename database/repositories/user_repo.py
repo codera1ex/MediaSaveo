@@ -7,7 +7,10 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from database.models import ReferralEvent, User
+from database.models import ReferralEvent, StarWithdrawal, User
+
+STARS_PER_REFERRAL = 2
+MIN_WITHDRAW_STARS = 15
 
 
 def _generate_referral_code() -> str:
@@ -134,6 +137,7 @@ class UserRepository:
         *,
         referred_user_id: int,
         referral_code: str,
+        verify_now: bool = True,
     ) -> tuple[bool, str]:
         """Attribute a referral deep link once, blocking self-referrals and duplicates."""
         cleaned = referral_code.strip()
@@ -167,20 +171,65 @@ class UserRepository:
                 return False, "already_referred"
 
             referred.referred_by_user_id = referrer.telegram_user_id
-            referrer.referral_count = int(referrer.referral_count or 0) + 1
-            referrer.referral_bonus_quota = int(referrer.referral_bonus_quota or 0) + 1
+            now = datetime.now(UTC)
+            if verify_now:
+                referrer.referral_count = int(referrer.referral_count or 0) + 1
+                referrer.referral_bonus_quota = int(referrer.referral_bonus_quota or 0) + 1
+                referrer.star_balance = int(referrer.star_balance or 0) + STARS_PER_REFERRAL
+                session.add(
+                    ReferralEvent(
+                        referrer_user_id=referrer.telegram_user_id,
+                        referred_user_id=referred_user_id,
+                        referral_code=cleaned,
+                        status="verified",
+                        stars_awarded=STARS_PER_REFERRAL,
+                        verified_at=now,
+                    )
+                )
+                await session.commit()
+                return True, "attributed"
+
             session.add(
                 ReferralEvent(
                     referrer_user_id=referrer.telegram_user_id,
                     referred_user_id=referred_user_id,
                     referral_code=cleaned,
+                    status="pending",
+                    stars_awarded=0,
+                    verified_at=None,
                 )
             )
             await session.commit()
-            return True, "attributed"
+            return True, "pending"
+
+    async def complete_pending_referral(
+        self,
+        *,
+        referred_user_id: int,
+    ) -> tuple[bool, int | None, int]:
+        """Verify a pending referral after force-join and award 2 stars to the referrer."""
+        async with self._session_factory() as session:
+            stmt = select(ReferralEvent).where(
+                ReferralEvent.referred_user_id == referred_user_id,
+                ReferralEvent.status == "pending",
+            )
+            evt = (await session.execute(stmt)).scalar_one_or_none()
+            if evt is None:
+                return False, None, 0
+
+            referrer = await session.get(User, evt.referrer_user_id)
+            evt.status = "verified"
+            evt.stars_awarded = STARS_PER_REFERRAL
+            evt.verified_at = datetime.now(UTC)
+            if referrer is not None:
+                referrer.referral_count = int(referrer.referral_count or 0) + 1
+                referrer.referral_bonus_quota = int(referrer.referral_bonus_quota or 0) + 1
+                referrer.star_balance = int(referrer.star_balance or 0) + STARS_PER_REFERRAL
+            await session.commit()
+            return True, evt.referrer_user_id, STARS_PER_REFERRAL
 
     async def get_referral_stats(self, telegram_user_id: int) -> dict[str, Any]:
-        """Return referral_code, referral_count, referral_bonus_quota, and referred_by_user_id."""
+        """Return referral_code, counts, star_balance, and pending withdrawal count."""
         async with self._session_factory() as session:
             user = await session.get(User, telegram_user_id)
             if user is None:
@@ -192,17 +241,71 @@ class UserRepository:
                     "referral_code": code,
                     "referral_count": 0,
                     "referral_bonus_quota": 0,
+                    "star_balance": 0,
                     "referred_by_user_id": None,
+                    "pending_withdrawals": 0,
                 }
             if not user.referral_code:
                 user.referral_code = _generate_referral_code()
                 await session.commit()
+            pending_wd = await session.scalar(
+                select(func.count(StarWithdrawal.id)).where(
+                    StarWithdrawal.user_id == telegram_user_id,
+                    StarWithdrawal.status == "pending",
+                )
+            )
             return {
                 "referral_code": str(user.referral_code),
                 "referral_count": int(user.referral_count or 0),
                 "referral_bonus_quota": int(user.referral_bonus_quota or 0),
+                "star_balance": int(user.star_balance or 0),
                 "referred_by_user_id": user.referred_by_user_id,
+                "pending_withdrawals": int(pending_wd or 0),
             }
+
+    async def create_star_withdrawal(
+        self,
+        *,
+        user_id: int,
+        amount_stars: int | None = None,
+    ) -> tuple[bool, str, StarWithdrawal | None]:
+        """Deduct stars and create a pending withdrawal request (min 15 stars)."""
+        async with self._session_factory() as session:
+            user = await session.get(User, user_id)
+            if user is None:
+                return False, "User record not found. Send /start first.", None
+            balance = int(user.star_balance or 0)
+            target = balance if amount_stars is None else int(amount_stars)
+            if target < MIN_WITHDRAW_STARS:
+                return (
+                    False,
+                    f"Minimum withdrawal is {MIN_WITHDRAW_STARS} stars (you have {balance}).",
+                    None,
+                )
+            if balance < target:
+                return (
+                    False,
+                    f"Insufficient stars: requested {target}, available {balance}.",
+                    None,
+                )
+            user.star_balance = balance - target
+            wd = StarWithdrawal(user_id=user_id, amount_stars=target, status="pending")
+            session.add(wd)
+            await session.commit()
+            await session.refresh(wd)
+            return True, f"Withdrawal request #{wd.id} for {target} stars submitted.", wd
+
+    async def list_user_withdrawals(self, user_id: int, limit: int = 5) -> list[StarWithdrawal]:
+        """Return recent star withdrawal requests for a user."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(StarWithdrawal)
+                .where(StarWithdrawal.user_id == user_id)
+                .order_by(StarWithdrawal.created_at.desc())
+                .limit(limit)
+            )
+            result = await session.execute(stmt)
+            return list(result.scalars().all())
 
     async def get_referral_bonus(self, telegram_user_id: int) -> int:
         """Return referral_bonus_quota for a user (0 if unset)."""
