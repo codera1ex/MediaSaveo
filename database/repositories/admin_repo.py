@@ -17,8 +17,10 @@ class AdminRepository:
         self._session_factory = session_factory
 
     async def get_stats_24h(self) -> dict[str, int]:
-        """Return 24-hour job totals, cache hits, and active job counts."""
-        since = datetime.now(UTC) - timedelta(hours=24)
+        """Return 24-hour job totals, DAU, group downloads, cache hits, and active job counts."""
+        now = datetime.now(UTC)
+        since = now - timedelta(hours=24)
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         async with self._session_factory() as session:
             total_jobs = await session.scalar(
                 select(func.count(Job.id)).where(Job.created_at >= since)
@@ -34,11 +36,38 @@ class AdminRepository:
             )
             cached_entries = await session.scalar(select(func.count(MediaCache.id)))
             total_users = await session.scalar(select(func.count(User.telegram_user_id)))
+            dau_24h = await session.scalar(
+                select(func.count(User.telegram_user_id)).where(User.last_active_at >= since)
+            )
             completed_jobs = await session.scalar(
                 select(func.count(Job.id)).where(Job.created_at >= since, Job.status == "COMPLETED")
             )
+            total_groups = await session.scalar(
+                select(func.count(func.distinct(Job.chat_id))).where(Job.chat_id < 0)
+            )
+            active_groups_24h = await session.scalar(
+                select(func.count(func.distinct(Job.chat_id))).where(
+                    Job.chat_id < 0,
+                    Job.created_at >= since,
+                )
+            )
+            total_group_downloads = await session.scalar(
+                select(func.count(Job.id)).where(Job.chat_id < 0, Job.status == "COMPLETED")
+            )
+            today_group_downloads = await session.scalar(
+                select(func.count(Job.id)).where(
+                    Job.chat_id < 0,
+                    Job.status == "COMPLETED",
+                    Job.created_at >= today_start,
+                )
+            )
             return {
                 "total_users": int(total_users or 0),
+                "dau_24h": int(dau_24h or 0),
+                "total_groups": int(total_groups or 0),
+                "active_groups_24h": int(active_groups_24h or 0),
+                "total_group_downloads": int(total_group_downloads or 0),
+                "today_group_downloads": int(today_group_downloads or 0),
                 "total_jobs_24h": int(total_jobs or 0),
                 "completed_jobs_24h": int(completed_jobs or 0),
                 "cache_hits_24h": int(cache_hits or 0),

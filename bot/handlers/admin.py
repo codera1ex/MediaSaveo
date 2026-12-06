@@ -14,6 +14,7 @@ from redis.asyncio import Redis
 
 from bot.middlewares.auth_admin import AdminOnlyFilter
 from bot.middlewares.maintenance import is_bot_paused, set_bot_paused
+from bot.services.admin_telemetry import ProxyProbeResult, collect_live_telemetry
 from bot.ui.visuals import safe_edit_message
 from core.config import Settings
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
@@ -91,18 +92,45 @@ async def _safe_redis_ping(redis_client: Redis | None) -> tuple[bool, int, int]:
         return False, 0, 0
 
 
+def _format_proxy_line(name: str, probe: ProxyProbeResult) -> str:
+    icon = "✅" if probe.ok else "❌"
+    if probe.latency_ms is not None:
+        return (
+            f"• {name}: {icon} <code>{escape(probe.label)}</code> "
+            f"(<code>{probe.latency_ms}ms</code>)"
+        )
+    return f"• {name}: {icon} <code>{escape(probe.label)}</code>"
+
+
 async def _render_stats_card(
     admin_repo: AdminRepository | None,
     redis_client: Redis | None,
     compat_registry: CompatibilityRegistry | None,
+    *,
+    bot: Bot | None = None,
+    settings: Settings | None = None,
+    bot_started_at: float | None = None,
 ) -> str:
-    paused = await is_bot_paused(redis_client)
+    paused, telemetry = await asyncio.gather(
+        is_bot_paused(redis_client),
+        collect_live_telemetry(
+            bot=bot,
+            redis_client=redis_client,
+            settings=settings,
+            bot_started_at=bot_started_at,
+        ),
+    )
     state_label = "PAUSED" if paused else "ACTIVE"
     stats = (
         await admin_repo.get_stats_24h()
         if admin_repo is not None
         else {
             "total_users": 0,
+            "dau_24h": 0,
+            "total_groups": 0,
+            "active_groups_24h": 0,
+            "total_group_downloads": 0,
+            "today_group_downloads": 0,
             "total_jobs_24h": 0,
             "completed_jobs_24h": 0,
             "cache_hits_24h": 0,
@@ -112,15 +140,38 @@ async def _render_stats_card(
         }
     )
     reg_count = len(compat_registry.entries) if compat_registry is not None else 0
+    jobs_24h = int(stats.get("total_jobs_24h", 0))
+    done_24h = int(stats.get("completed_jobs_24h", 0))
+    failed_24h = int(stats.get("failed_jobs_24h", 0))
+    fail_pct = round((failed_24h / jobs_24h) * 100.0, 1) if jobs_24h > 0 else 0.0
+    tg_ping = f"{telemetry.telegram_api_ms}ms" if telemetry.telegram_api_ms is not None else "n/a"
+    redis_ping = f"{telemetry.redis_ping_ms}ms" if telemetry.redis_ping_ms is not None else "n/a"
+
     lines = [
-        f"📊 <b>Media Saveo Control Center</b> · <code>{state_label}</code>",
-        f"👥 Users: <b>{stats.get('total_users', 0)}</b> · Registry: <b>{reg_count}</b>",
-        f"🧾 Jobs (24h): <b>{stats['total_jobs_24h']}</b> · "
-        f"Done: <b>{stats.get('completed_jobs_24h', 0)}</b> · "
-        f"Failed: <b>{stats['failed_jobs_24h']}</b>",
-        f"⚡ Cache hits (24h): <b>{stats['cache_hits_24h']}</b> · "
-        f"Stored: <b>{stats['cached_entries']}</b>",
-        f"⚙️ Active jobs: <b>{stats['active_jobs']}</b>",
+        f"🛡 <b>Media Saveo Control Center</b> · <code>{state_label}</code>",
+        f"⏱️ Uptime: <code>{escape(telemetry.uptime)}</code> · "
+        f"Ping: <code>{tg_ping}</code> · Redis: <code>{redis_ping}</code>",
+        "",
+        "<b>Audience &amp; Groups</b>",
+        f"• Users: <b>{stats.get('total_users', 0)}</b> · "
+        f"DAU (24h): <b>{stats.get('dau_24h', 0)}</b>",
+        f"• Groups: <b>{stats.get('total_groups', 0)}</b> · "
+        f"Active (24h): <b>{stats.get('active_groups_24h', 0)}</b>",
+        f"• Group Downloads: <b>{stats.get('total_group_downloads', 0)}</b> "
+        f"(Today: <b>{stats.get('today_group_downloads', 0)}</b>)",
+        "",
+        "<b>Daily Downloads &amp; Pipeline</b>",
+        f"• Jobs (24h): <b>{jobs_24h}</b> · Done: <b>{done_24h}</b> · "
+        f"Failed: <b>{failed_24h}</b> ({fail_pct}%)",
+        f"• Cache Hits: <b>{stats.get('cache_hits_24h', 0)}</b> · "
+        f"Active: <b>{stats.get('active_jobs', 0)}</b> · Registry: <b>{reg_count}</b>",
+        "",
+        "<b>Live System &amp; Proxies</b>",
+        f"• Speed: <code>{telemetry.speed_mbps} Mbps</code>",
+        f"• Disk: <code>{telemetry.free_gb} GB</code> free "
+        f"(<code>{telemetry.used_pct}%</code> used · tmp <code>{telemetry.tmp_mb} MB</code>)",
+        _format_proxy_line("YT Proxy", telemetry.yt_proxy),
+        _format_proxy_line("TeraBox Proxy", telemetry.terabox_proxy),
     ]
     if admin_repo is not None:
         maybe_errors = admin_repo.list_recent_errors(limit=3)
@@ -465,10 +516,19 @@ async def handle_admin_stats(
     admin_repo: AdminRepository | None = None,
     redis_client: Redis | None = None,
     compat_registry: CompatibilityRegistry | None = None,
+    settings: Settings | None = None,
+    bot_started_at: float | None = None,
 ) -> None:
     """Display operator stats card and control buttons."""
     paused = await is_bot_paused(redis_client)
-    card = await _render_stats_card(admin_repo, redis_client, compat_registry)
+    card = await _render_stats_card(
+        admin_repo,
+        redis_client,
+        compat_registry,
+        bot=getattr(message, "bot", None),
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
     if admin_repo is not None and message.from_user is not None:
         await admin_repo.record_audit_log(
             admin_user_id=message.from_user.id,
@@ -957,6 +1017,7 @@ async def handle_admin_callback(
     compat_registry: CompatibilityRegistry | None = None,
     circuit_breaker: ProviderCircuitBreaker | None = None,
     settings: Settings | None = None,
+    bot_started_at: float | None = None,
 ) -> None:
     """Handle inline admin control card, provider, queue, user, cache, and broadcast actions."""
     if not isinstance(callback.message, Message):
@@ -1275,7 +1336,14 @@ async def handle_admin_callback(
         return
 
     paused = await is_bot_paused(redis_client)
-    card = await _render_stats_card(admin_repo, redis_client, compat_registry)
+    card = await _render_stats_card(
+        admin_repo,
+        redis_client,
+        compat_registry,
+        bot=callback.bot,
+        settings=settings,
+        bot_started_at=bot_started_at,
+    )
     card += f"\n✅ <b>UPDATED</b> · Admin <code>{uid}</code>"
     await safe_edit_message(callback.message, card, reply_markup=_admin_menu_keyboard(paused))
     with contextlib.suppress(TelegramBadRequest):
