@@ -297,6 +297,7 @@ async def run_discovery_worker(*, max_concurrent_discoveries: int = 4) -> None:
         ],
         allow_non_standard_ports=settings.allow_non_standard_ports,
         max_redirect_hops=settings.max_redirect_hops,
+        redis_client=redis_client,
     )
 
     semaphore = asyncio.Semaphore(max(1, max_concurrent_discoveries))

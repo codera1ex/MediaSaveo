@@ -18,6 +18,7 @@ from core.contracts.media import (
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.browser_ssrf import handle_ssrf_route
+from core.security.egress_proxy import SSRFEgressProxy
 from core.security.ssrf import SSRFError, validate_url
 from core.security.url_normalizer import normalize_url
 
@@ -183,12 +184,24 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
         manifest_tasks: list[asyncio.Task[None]] = []
         auth_http_blocked = False
 
+        egress_proxy: SSRFEgressProxy | None = None
         try:
-            pw, browser = await self._launch_browser()
-            context = await browser.new_context(
-                java_script_enabled=True,
-                ignore_https_errors=False,
+            egress_proxy = SSRFEgressProxy(
+                allow_non_standard_ports=self._allow_non_standard_ports
             )
+            egress_url = await egress_proxy.start()
+            pw, browser = await self._launch_browser()
+            try:
+                context = await browser.new_context(
+                    java_script_enabled=True,
+                    ignore_https_errors=False,
+                    proxy={"server": egress_url},
+                )
+            except TypeError:
+                context = await browser.new_context(
+                    java_script_enabled=True,
+                    ignore_https_errors=False,
+                )
             page = await context.new_page()
 
             async def _on_route(route: Any) -> None:
@@ -305,6 +318,9 @@ class BrowserDiscoveryAdapter(BaseProviderAdapter):
             if pw is not None:
                 with contextlib.suppress(Exception):
                     await pw.stop()
+            if egress_proxy is not None:
+                with contextlib.suppress(Exception):
+                    await egress_proxy.stop()
 
         body_text = str(dom.get("bodyText") or "")
 

@@ -168,6 +168,12 @@ class AiogramDeliveryTransport:
             )
         if output.output_kind == OutputKind.ALBUM:
             all_paths = [output.file_path, *output.extra_file_paths]
+            for p in all_paths:
+                if p.stat().st_size > 51_380_224:
+                    raise MediaSaveoError(
+                        ErrorCode.FILE_TOO_LARGE,
+                        f"Album item '{p.name}' exceeds Telegram Bot API 50 MB limit.",
+                    )
             valid_photo_exts = {".jpg", ".jpeg", ".png", ".webp"}
             photo_paths: list[Path] = []
             fallback_doc_paths: list[Path] = []

@@ -27,7 +27,12 @@ PROCESSING_QUEUE_KEY = "queue:process"
 PROCESSING_INFLIGHT_KEY = "queue:process:inflight"
 PROCESSING_LEASES_KEY = "queue:process:leases"
 PROCESSING_OWNERS_KEY = "queue:process:owners"
+PROCESSING_ATTEMPTS_KEY = "queue:process:attempts"
+PROCESSING_DEAD_LETTER_KEY = "queue:process:dead_letter"
+DEFAULT_MAX_RECOVERY_ATTEMPTS = 3
 DELIVERY_DONE_KEY_PREFIX = "delivery:done:"
+ALBUM_BATCH_KEY_PREFIX = "delivery:album_batches:"
+PROGRESS_TERMINAL_KEY_PREFIX = "progress:terminal:"
 DEFAULT_LEASE_SECONDS = 300.0
 PROGRESS_CHANNEL = "progress_events"
 PROGRESS_TERMINAL_LIST_KEY = "progress:terminal_events"
@@ -606,8 +611,12 @@ class RedisJobQueue:
         owners_key: str,
         now_ts: float | None = None,
         limit: int = 50,
+        attempts_key: str | None = None,
+        dead_letter_key: str | None = None,
+        max_attempts: int = DEFAULT_MAX_RECOVERY_ATTEMPTS,
     ) -> list[str]:
         ts = now_ts if now_ts is not None else time.time()
+        recovered_ids: list[str] = []
         if hasattr(self._redis, "eval"):
             with contextlib.suppress(NotImplementedError):
                 recovered = await cast(
@@ -623,7 +632,14 @@ class RedisJobQueue:
                         str(max(1, limit)),
                     ),
                 )
-                return [str(j) for j in (recovered or [])]
+                recovered_ids = [str(j) for j in (recovered or [])]
+                return await self._apply_retry_ceiling(
+                    recovered_ids=recovered_ids,
+                    queue_key=queue_key,
+                    attempts_key=attempts_key,
+                    dead_letter_key=dead_letter_key,
+                    max_attempts=max_attempts,
+                )
         async with self._fallback_lock:
             if not hasattr(self._redis, "zrangebyscore"):
                 return []
@@ -631,7 +647,6 @@ class RedisJobQueue:
                 Awaitable[list[str]],
                 self._redis.zrangebyscore(leases_key, "-inf", ts, start=0, num=limit),
             )
-            recovered_ids: list[str] = []
             for jid in expired:
                 jid_str = str(jid)
                 raw = await cast(Awaitable[str | None], self._redis.hget(inflight_key, jid_str))
@@ -639,9 +654,44 @@ class RedisJobQueue:
                 await cast(Awaitable[int], self._redis.hdel(inflight_key, jid_str))
                 await cast(Awaitable[int], self._redis.hdel(owners_key, jid_str))
                 if raw:
+                    if attempts_key and dead_letter_key and hasattr(self._redis, "hincrby"):
+                        cnt = int(
+                            await cast(
+                                Awaitable[int], self._redis.hincrby(attempts_key, jid_str, 1)
+                            )
+                        )
+                        if cnt > max_attempts:
+                            await cast(
+                                Awaitable[int], self._redis.lpush(dead_letter_key, raw)
+                            )
+                            continue
                     await cast(Awaitable[int], self._redis.lpush(queue_key, raw))
                     recovered_ids.append(jid_str)
             return recovered_ids
+
+    async def _apply_retry_ceiling(
+        self,
+        *,
+        recovered_ids: list[str],
+        queue_key: str,
+        attempts_key: str | None,
+        dead_letter_key: str | None,
+        max_attempts: int,
+    ) -> list[str]:
+        if not recovered_ids or not attempts_key or not dead_letter_key:
+            return recovered_ids
+        kept: list[str] = []
+        for jid_str in recovered_ids:
+            cnt = 1
+            if hasattr(self._redis, "hincrby"):
+                cnt = int(await cast(Awaitable[int], self._redis.hincrby(attempts_key, jid_str, 1)))
+            if cnt > max_attempts and hasattr(self._redis, "lpop"):
+                raw = await cast(Awaitable[str | None], self._redis.lpop(queue_key))
+                if raw:
+                    await cast(Awaitable[int], self._redis.lpush(dead_letter_key, raw))
+            else:
+                kept.append(jid_str)
+        return kept
 
     async def claim_processing(
         self,
@@ -738,8 +788,9 @@ class RedisJobQueue:
         *,
         now_ts: float | None = None,
         limit: int = 50,
+        max_attempts: int = DEFAULT_MAX_RECOVERY_ATTEMPTS,
     ) -> list[str]:
-        """Atomically requeue in-flight jobs whose worker leases have expired."""
+        """Atomically requeue in-flight jobs whose worker leases have expired (with DLQ ceiling)."""
         return await self._recover_queue_leases(
             queue_key=PROCESSING_QUEUE_KEY,
             inflight_key=PROCESSING_INFLIGHT_KEY,
@@ -747,7 +798,70 @@ class RedisJobQueue:
             owners_key=PROCESSING_OWNERS_KEY,
             now_ts=now_ts,
             limit=limit,
+            attempts_key=PROCESSING_ATTEMPTS_KEY,
+            dead_letter_key=PROCESSING_DEAD_LETTER_KEY,
+            max_attempts=max_attempts,
         )
+
+    async def is_lease_owner(self, job_id: str, *, owner_id: str) -> bool:
+        """Return True if owner_id still holds the active processing lease for job_id."""
+        if not hasattr(self._redis, "hget"):
+            return True
+        cur = await cast(Awaitable[str | None], self._redis.hget(PROCESSING_OWNERS_KEY, job_id))
+        return cur == owner_id
+
+    async def mark_album_batch_sent(
+        self, job_id: str, batch_index: int, *, ttl_seconds: int = 86_400
+    ) -> None:
+        """Record a sent album batch index so partial album recovery skips duplicates."""
+        if hasattr(self._redis, "sadd"):
+            key = f"{ALBUM_BATCH_KEY_PREFIX}{job_id}"
+            await cast(Awaitable[int], self._redis.sadd(key, str(batch_index)))
+            if hasattr(self._redis, "expire"):
+                await self._redis.expire(key, ttl_seconds)
+
+    async def is_album_batch_sent(self, job_id: str, batch_index: int) -> bool:
+        """Return True if album batch_index was already sent for job_id."""
+        if not hasattr(self._redis, "sismember"):
+            return False
+        return bool(
+            await cast(
+                Awaitable[int],
+                self._redis.sismember(f"{ALBUM_BATCH_KEY_PREFIX}{job_id}", str(batch_index)),
+            )
+        )
+
+    async def drain_pending_queues(self) -> tuple[int, int]:
+        """Atomically drain pending queues and return (drained_pending, inflight_count)."""
+        drained = 0
+        for qkey in (DISCOVERY_QUEUE_KEY, BROWSER_DISCOVERY_QUEUE_KEY, PROCESSING_QUEUE_KEY):
+            if hasattr(self._redis, "eval"):
+                with contextlib.suppress(NotImplementedError):
+                    n = await cast(
+                        Awaitable[int],
+                        self._redis.eval(
+                            "local n = redis.call('LLEN', KEYS[1]); "
+                            "redis.call('DEL', KEYS[1]); return n",
+                            1,
+                            qkey,
+                        ),
+                    )
+                    drained += int(n or 0)
+                    continue
+            async with self._fallback_lock:
+                if hasattr(self._redis, "rpop"):
+                    while await cast(Awaitable[str | None], self._redis.rpop(qkey)) is not None:
+                        drained += 1
+                elif hasattr(self._redis, "llen") and hasattr(self._redis, "delete"):
+                    qlen = int(await cast(Awaitable[int], self._redis.llen(qkey)))
+                    if qlen > 0:
+                        await self._redis.delete(qkey)
+                        drained += qlen
+        inflight = 0
+        for ikey in (DISCOVERY_INFLIGHT_KEY, BROWSER_INFLIGHT_KEY, PROCESSING_INFLIGHT_KEY):
+            if hasattr(self._redis, "hlen"):
+                inflight += int(await cast(Awaitable[int], self._redis.hlen(ikey)))
+        return drained, inflight
 
     async def mark_delivery_completed(self, job_id: str, *, ttl_seconds: int = 86_400) -> None:
         """Record idempotent delivery marker so crash-before-ACK skips duplicate send."""
@@ -811,18 +925,28 @@ class RedisJobQueue:
     async def publish_progress(self, event: ProgressEvent) -> None:
         """Publish a progress update event and durably buffer terminal events for reconnects."""
         payload = event.model_dump_json()
-        if event.completed and hasattr(self._redis, "lpush"):
-            with contextlib.suppress(Exception):
-                await cast(Awaitable[int], self._redis.lpush(PROGRESS_TERMINAL_LIST_KEY, payload))
-                if hasattr(self._redis, "ltrim"):
-                    await cast(
-                        Awaitable[str],
-                        self._redis.ltrim(
-                            PROGRESS_TERMINAL_LIST_KEY, 0, PROGRESS_TERMINAL_MAX_LEN - 1
-                        ),
+        if event.completed:
+            if hasattr(self._redis, "set"):
+                with contextlib.suppress(Exception):
+                    await self._redis.set(
+                        f"{PROGRESS_TERMINAL_KEY_PREFIX}{event.job_id}",
+                        payload,
+                        ex=600,
                     )
-                if hasattr(self._redis, "expire"):
-                    await self._redis.expire(PROGRESS_TERMINAL_LIST_KEY, 300)
+            if hasattr(self._redis, "lpush"):
+                with contextlib.suppress(Exception):
+                    await cast(
+                        Awaitable[int], self._redis.lpush(PROGRESS_TERMINAL_LIST_KEY, payload)
+                    )
+                    if hasattr(self._redis, "ltrim"):
+                        await cast(
+                            Awaitable[str],
+                            self._redis.ltrim(
+                                PROGRESS_TERMINAL_LIST_KEY, 0, PROGRESS_TERMINAL_MAX_LEN - 1
+                            ),
+                        )
+                    if hasattr(self._redis, "expire"):
+                        await self._redis.expire(PROGRESS_TERMINAL_LIST_KEY, 300)
         await self._redis.publish(PROGRESS_CHANNEL, payload)
 
     async def get_total_queue_depth(self) -> int:

@@ -202,6 +202,24 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
+    def _validate_operator_proxies(self) -> "Settings":
+        from core.security.ssrf import parse_trusted_proxy_endpoint
+
+        for key_name, raw_proxy in (
+            ("OPERATOR_YOUTUBE_PROXY_URL", self.operator_youtube_proxy_url),
+            ("OPERATOR_TERABOX_PROXY_URL", self.operator_terabox_proxy_url),
+        ):
+            if raw_proxy is None:
+                continue
+            parsed = urlsplit(raw_proxy.strip())
+            scheme = parsed.scheme.lower()
+            if scheme not in {"socks5", "socks5h", "socks4", "http", "https"}:
+                raise ValueError(f"{key_name} uses an unsupported proxy scheme.")
+            if parse_trusted_proxy_endpoint(raw_proxy) is None:
+                raise ValueError(f"{key_name} must include a valid host and port.")
+        return self
+
+    @model_validator(mode="after")
     def _validate_production_credentials(self) -> "Settings":
         if self.app_env not in {"staging", "production"}:
             return self

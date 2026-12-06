@@ -1,6 +1,7 @@
 """Provider adapter router/registry."""
 
 import contextlib
+from typing import Any
 
 import httpx
 
@@ -29,6 +30,7 @@ class ProviderRegistry:
         http_client: httpx.AsyncClient | None = None,
         circuit_breaker: ProviderCircuitBreaker | None = None,
         compat_registry: CompatibilityRegistry | None = None,
+        redis_client: Any | None = None,
     ) -> None:
         self._adapters = adapters
         self._allow_non_standard_ports = allow_non_standard_ports
@@ -36,9 +38,21 @@ class ProviderRegistry:
         self._http_client = http_client
         self._circuit_breaker = circuit_breaker
         self._compat_registry = compat_registry
+        self._redis = redis_client
+        self._disabled_providers_cache: set[str] = set()
+
+    async def refresh_disabled_providers(self) -> None:
+        """Refresh shared disabled-provider set from Redis so worker processes stay in sync."""
+        if self._redis is None or not hasattr(self._redis, "smembers"):
+            return
+        with contextlib.suppress(Exception):
+            members = await self._redis.smembers("providers:disabled")
+            self._disabled_providers_cache = {str(m) for m in members}
 
     def is_provider_available(self, provider_id: str) -> bool:
         """Return True if provider_id is enabled in compatibility registry and circuit is closed."""
+        if provider_id in self._disabled_providers_cache:
+            return False
         if self._compat_registry is not None:
             entry = self._compat_registry.entries.get(provider_id)
             if entry is not None and entry.status == "disabled":
@@ -75,6 +89,7 @@ class ProviderRegistry:
         max_items: int = 25,
     ) -> DiscoveryResult:
         """Try matching adapters in order, then redirect/HTML og:image fallback."""
+        await self.refresh_disabled_providers()
         last_error: MediaSaveoError | None = None
         for adapter in self._adapters:
             if not adapter.can_handle(url):

@@ -119,10 +119,13 @@ async def process_media_task(
     singleflight_wait_seconds: float = 15.0,
     download_log_channel_id: int | None = None,
     user_repo: UserRepository | None = None,
+    lease_owner_id: str | None = None,
+    terabox_retention_seconds: int = 3600,
 ) -> None:
     """Execute a single download -> FFmpeg -> delivery job with guaranteed zero-retention purge."""
     job_uuid = UUID(task.job_id)
     pipeline_started = time.perf_counter()
+    preserve_records_for_requeue = False
     queue_wait_ms = round(max(0.0, (time.time() - task.enqueued_at) * 1000.0), 2)
     req_id = bind_request_context(request_id=task.request_id or task.job_id, job_id=task.job_id)
     last_emit_at = 0.0
@@ -266,6 +269,11 @@ async def process_media_task(
         selected_fmt: MediaFormat | None = None
 
         if task.direct_mode and task.source_url:
+            refresh_fn = getattr(registry, "refresh_disabled_providers", None)
+            if callable(refresh_fn):
+                ref_res = refresh_fn()
+                if inspect.isawaitable(ref_res):
+                    await ref_res
             job_url_hash = task.url_hash
             if task.format_signature == "mp3_audio" or task.prefer_audio:
                 selected_fmt = MediaFormat(
@@ -339,6 +347,7 @@ async def process_media_task(
         classification = classify_source(
             normalized_url,
             provider_id=provider_id_hint,
+            terabox_retention_seconds=terabox_retention_seconds,
         )
         caption = build_delivery_caption(item_title, classification)
         audio_caption = build_delivery_caption(
@@ -803,6 +812,13 @@ async def process_media_task(
             }
             if post_reply_markup is not None:
                 deliver_kwargs["reply_markup"] = post_reply_markup
+            if lease_owner_id is not None:
+                is_owner_fn = getattr(queue, "is_lease_owner", None)
+                if callable(is_owner_fn):
+                    own_res = is_owner_fn(task.job_id, owner_id=lease_owner_id)
+                    if inspect.isawaitable(own_res) and not await own_res:
+                        raise JobCancelledError()
+
             delivery_res = await delivery_router.deliver_file(**deliver_kwargs)
             mark_deliv_fn = getattr(queue, "mark_delivery_completed", None)
             if callable(mark_deliv_fn):
@@ -949,14 +965,17 @@ async def process_media_task(
         await _emit("Failed", detail=exc.user_message, completed=True)
     except asyncio.CancelledError:
         logger.warning("processing_worker_task_cancelled_on_shutdown", job_id=task.job_id)
-        with contextlib.suppress(Exception):
-            await _emit(
-                "Cancelled",
-                detail=(
-                    "Processing was interrupted by server restart. Please send the link again."
-                ),
-                completed=True,
-            )
+        if lease_owner_id is not None:
+            preserve_records_for_requeue = True
+        else:
+            with contextlib.suppress(Exception):
+                await _emit(
+                    "Cancelled",
+                    detail=(
+                        "Processing was interrupted by server restart. Please send the link again."
+                    ),
+                    completed=True,
+                )
         raise
     except Exception:
         logger.exception("processing_worker_unhandled_error", job_id=task.job_id)
@@ -987,9 +1006,10 @@ async def process_media_task(
                 )
                 if callable(getattr(rel_res, "__await__", None)):
                     await rel_res
-        with contextlib.suppress(Exception):
-            await queue.release_user_slot(user_id=task.user_id, job_id=task.job_id)
-        await _purge_job_records()
+        if not preserve_records_for_requeue:
+            with contextlib.suppress(Exception):
+                await queue.release_user_slot(user_id=task.user_id, job_id=task.job_id)
+            await _purge_job_records()
         clear_request_context()
 
 
@@ -1093,7 +1113,8 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                 operator_cookies_path=settings.operator_cookies_path,
                 allow_non_standard_ports=settings.allow_non_standard_ports,
             ),
-        ]
+        ],
+        redis_client=redis_client,
     )
     processor = FFmpegProcessor(timeout_seconds=settings.ffmpeg_timeout_seconds)
 
@@ -1142,6 +1163,8 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
                     singleflight_wait_seconds=settings.singleflight_wait_seconds,
                     download_log_channel_id=settings.download_log_channel_id,
                     user_repo=user_repo,
+                    lease_owner_id=claimed.owner_id,
+                    terabox_retention_seconds=settings.terabox_retention_seconds,
                 )
             except asyncio.CancelledError:
                 requeue_on_cancel = True

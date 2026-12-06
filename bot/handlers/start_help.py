@@ -54,6 +54,19 @@ _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _CACHED_BOT_USERNAME: str | None = None
 _LAST_START_MSG_IDS: dict[int, int] = {}
 _LAST_START_TTL_SECONDS = 172_800
+_START_USER_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _get_start_user_lock(user_id: int) -> asyncio.Lock:
+    if len(_START_USER_LOCKS) >= 4096:
+        for k, lk in list(_START_USER_LOCKS.items()):
+            if not lk.locked():
+                _START_USER_LOCKS.pop(k, None)
+    lock = _START_USER_LOCKS.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _START_USER_LOCKS[user_id] = lock
+    return lock
 
 
 def get_welcome_banner_path(settings: Settings | None = None) -> Path:
@@ -364,74 +377,78 @@ async def handle_start(
         )
 
     if message.from_user is not None and not is_group:
-        await _delete_previous_dm_start_message(
-            bot=bot,
-            chat_id=message.chat.id,
-            user_id=message.from_user.id,
-            redis_client=redis_client,
-        )
-        tasks: list[Any] = [
-            _maybe_send_admin_start_alert(
+        async with _get_start_user_lock(message.from_user.id):
+            await _delete_previous_dm_start_message(
                 bot=bot,
-                settings=settings,
-                user_id=message.from_user.id,
-                first_name=first_name,
-                username=message.from_user.username,
-            ),
-            _send_welcome_card(
                 chat_id=message.chat.id,
-                caption=caption,
-                reply_markup=start_kb,
-                message=message,
-                bot=bot,
-                settings=settings,
+                user_id=message.from_user.id,
                 redis_client=redis_client,
-            ),
-        ]
-        if verified_referrer_id is not None:
-            tasks.append(
-                _notify_referrer_verified(
-                    bot=bot,
-                    referrer_id=verified_referrer_id,
-                    referred_user_id=message.from_user.id,
-                )
             )
-        user_log_ch = getattr(settings, "user_log_channel_id", None) if settings else None
-        if is_new_user and user_log_ch:
-            ref_id: int | None = verified_referrer_id
-            ref_uname: str | None = None
-            if ref_id is None and user_repo is not None:
-                with contextlib.suppress(Exception):
-                    st_fn = getattr(user_repo, "get_referral_stats", None)
-                    if callable(st_fn):
-                        st_res = st_fn(message.from_user.id)
-                        st = await st_res if inspect.isawaitable(st_res) else st_res
-                        if isinstance(st, dict) and isinstance(st.get("referred_by_user_id"), int):
-                            ref_id = st["referred_by_user_id"]
-            if ref_id is not None and user_repo is not None:
-                with contextlib.suppress(Exception):
-                    ref_user = await user_repo.get_user(ref_id)
-                    if ref_user is not None:
-                        ref_uname = getattr(ref_user, "username", None)
-            tasks.append(
-                send_user_first_start_log(
+            tasks: list[Any] = [
+                _maybe_send_admin_start_alert(
                     bot=bot,
-                    channel_id=user_log_ch,
+                    settings=settings,
                     user_id=message.from_user.id,
+                    first_name=first_name,
                     username=message.from_user.username,
-                    display_name=first_name,
-                    referrer_id=ref_id,
-                    referrer_username=ref_uname,
-                    referrer_code=start_payload if ref_id is not None else None,
+                ),
+                _send_welcome_card(
+                    chat_id=message.chat.id,
+                    caption=caption,
+                    reply_markup=start_kb,
+                    message=message,
+                    bot=bot,
+                    settings=settings,
+                    redis_client=redis_client,
+                ),
+            ]
+            if verified_referrer_id is not None:
+                tasks.append(
+                    _notify_referrer_verified(
+                        bot=bot,
+                        referrer_id=verified_referrer_id,
+                        referred_user_id=message.from_user.id,
+                    )
                 )
+            user_log_ch = getattr(settings, "user_log_channel_id", None) if settings else None
+            if is_new_user and user_log_ch:
+                ref_id: int | None = verified_referrer_id
+                ref_uname: str | None = None
+                if ref_id is None and user_repo is not None:
+                    with contextlib.suppress(Exception):
+                        st_fn = getattr(user_repo, "get_referral_stats", None)
+                        if callable(st_fn):
+                            st_res = st_fn(message.from_user.id)
+                            st = await st_res if inspect.isawaitable(st_res) else st_res
+                            if (
+                                isinstance(st, dict)
+                                and isinstance(st.get("referred_by_user_id"), int)
+                            ):
+                                ref_id = st["referred_by_user_id"]
+                if ref_id is not None and user_repo is not None:
+                    with contextlib.suppress(Exception):
+                        ref_user = await user_repo.get_user(ref_id)
+                        if ref_user is not None:
+                            ref_uname = getattr(ref_user, "username", None)
+                tasks.append(
+                    send_user_first_start_log(
+                        bot=bot,
+                        channel_id=user_log_ch,
+                        user_id=message.from_user.id,
+                        username=message.from_user.username,
+                        display_name=first_name,
+                        referrer_id=ref_id,
+                        referrer_username=ref_uname,
+                        referrer_code=start_payload if ref_id is not None else None,
+                    )
+                )
+            results = await asyncio.gather(*tasks)
+            sent_welcome = results[1] if len(results) > 1 else None
+            await _save_dm_start_message_id(
+                user_id=message.from_user.id,
+                sent_msg=sent_welcome,
+                redis_client=redis_client,
             )
-        results = await asyncio.gather(*tasks)
-        sent_welcome = results[1] if len(results) > 1 else None
-        await _save_dm_start_message_id(
-            user_id=message.from_user.id,
-            sent_msg=sent_welcome,
-            redis_client=redis_client,
-        )
     else:
         await _send_welcome_card(
             chat_id=message.chat.id,

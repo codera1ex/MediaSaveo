@@ -266,10 +266,13 @@ async def send_visual_card(
         )
         file_sig: str | None = None
         visual_path = getattr(visual, "path", None)
+        visual_url = getattr(visual, "url", None)
         if visual_path is not None:
             with contextlib.suppress(OSError):
                 st = Path(visual_path).stat()
                 file_sig = f"{st.st_mtime_ns}:{st.st_size}"
+        elif visual_url is not None:
+            file_sig = hashlib.sha256(str(visual_url).encode("utf-8")).hexdigest()[:16]
         cached_fid = await _get_cached_file_id(
             resolved_key,
             redis_client,

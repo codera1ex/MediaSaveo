@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     Float,
@@ -31,6 +32,11 @@ class User(Base):
     """Telegram user record."""
 
     __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("star_balance >= 0", name="ck_users_star_balance_nonneg"),
+        CheckConstraint("referral_count >= 0", name="ck_users_referral_count_nonneg"),
+        CheckConstraint("referral_bonus_quota >= 0", name="ck_users_ref_bonus_nonneg"),
+    )
 
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     username: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -210,6 +216,10 @@ class ReferralEvent(Base):
     """Immutable referral attribution record (enforces one referrer per referred user)."""
 
     __tablename__ = "referral_events"
+    __table_args__ = (
+        CheckConstraint("stars_awarded >= 0", name="ck_referral_events_stars_nonneg"),
+        CheckConstraint("status IN ('pending', 'verified')", name="ck_referral_events_status"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     referrer_user_id: Mapped[int] = mapped_column(
@@ -241,6 +251,13 @@ class StarWithdrawal(Base):
     """DB-backed star withdrawal request (minimum 15 stars, unlimited balance)."""
 
     __tablename__ = "star_withdrawals"
+    __table_args__ = (
+        CheckConstraint("amount_stars >= 15", name="ck_star_withdrawals_min_amount"),
+        CheckConstraint(
+            "status IN ('pending', 'approved', 'rejected')",
+            name="ck_star_withdrawals_status",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(

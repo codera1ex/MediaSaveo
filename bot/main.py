@@ -314,6 +314,7 @@ async def run_bot() -> None:
         max_redirect_hops=settings.max_redirect_hops,
         circuit_breaker=circuit_breaker,
         compat_registry=compat_registry,
+        redis_client=redis_client,
     )
     job_service = OrchestratorJobService(
         user_repo=user_repo,

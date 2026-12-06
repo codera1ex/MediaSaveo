@@ -187,7 +187,9 @@ class UserRepository:
         referral_code: str,
         verify_now: bool = True,
     ) -> tuple[bool, str]:
-        """Attribute a referral deep link once, blocking self-referrals and duplicates."""
+        """Atomically attribute a referral once, blocking self-referrals and duplicates."""
+        from sqlalchemy.exc import IntegrityError
+
         cleaned = referral_code.strip()
         if not cleaned or len(cleaned) > 32:
             return False, "invalid_code"
@@ -200,79 +202,106 @@ class UserRepository:
             if referrer.telegram_user_id == referred_user_id:
                 return False, "self_referral"
 
-            referred = await session.get(User, referred_user_id)
-            if referred is None:
-                referred = User(
-                    telegram_user_id=referred_user_id,
-                    referral_code=_generate_referral_code(),
-                )
-                session.add(referred)
-            elif referred.referred_by_user_id is not None:
-                return False, "already_referred"
-
-            existing_evt = await session.scalar(
-                select(ReferralEvent.id).where(
-                    ReferralEvent.referred_user_id == referred_user_id
-                )
-            )
-            if existing_evt is not None:
-                return False, "already_referred"
-
-            referred.referred_by_user_id = referrer.telegram_user_id
             now = datetime.now(UTC)
-            if verify_now:
-                referrer.referral_count = int(referrer.referral_count or 0) + 1
-                referrer.referral_bonus_quota = int(referrer.referral_bonus_quota or 0) + 1
-                referrer.star_balance = int(referrer.star_balance or 0) + STARS_PER_REFERRAL
+            dialect_name = session.bind.dialect.name if session.bind is not None else ""
+            if dialect_name in {"postgresql", "sqlite"}:
+                insert_fn = pg_insert if dialect_name == "postgresql" else sqlite_insert
+                await session.execute(
+                    insert_fn(User)
+                    .values(
+                        telegram_user_id=referred_user_id,
+                        referral_code=_generate_referral_code(),
+                        last_active_at=now,
+                    )
+                    .on_conflict_do_nothing(index_elements=[User.telegram_user_id])
+                )
+
+            upd_ref = (
+                update(User)
+                .where(
+                    User.telegram_user_id == referred_user_id,
+                    User.referred_by_user_id.is_(None),
+                )
+                .values(referred_by_user_id=referrer.telegram_user_id)
+            )
+            upd_res = await session.execute(upd_ref)
+            if int(getattr(upd_res, "rowcount", 0) or 0) == 0:
+                await session.rollback()
+                return False, "already_referred"
+
+            try:
                 session.add(
                     ReferralEvent(
                         referrer_user_id=referrer.telegram_user_id,
                         referred_user_id=referred_user_id,
                         referral_code=cleaned,
-                        status="verified",
-                        stars_awarded=STARS_PER_REFERRAL,
-                        verified_at=now,
+                        status="verified" if verify_now else "pending",
+                        stars_awarded=STARS_PER_REFERRAL if verify_now else 0,
+                        verified_at=now if verify_now else None,
                     )
                 )
+                if verify_now:
+                    await session.execute(
+                        update(User)
+                        .where(User.telegram_user_id == referrer.telegram_user_id)
+                        .values(
+                            referral_count=User.referral_count + 1,
+                            referral_bonus_quota=User.referral_bonus_quota + 1,
+                            star_balance=User.star_balance + STARS_PER_REFERRAL,
+                        )
+                    )
                 await session.commit()
-                return True, "attributed"
+            except IntegrityError:
+                await session.rollback()
+                return False, "already_referred"
 
-            session.add(
-                ReferralEvent(
-                    referrer_user_id=referrer.telegram_user_id,
-                    referred_user_id=referred_user_id,
-                    referral_code=cleaned,
-                    status="pending",
-                    stars_awarded=0,
-                    verified_at=None,
-                )
-            )
-            await session.commit()
-            return True, "pending"
+            return True, ("attributed" if verify_now else "pending")
 
     async def complete_pending_referral(
         self,
         *,
         referred_user_id: int,
     ) -> tuple[bool, int | None, int]:
-        """Verify a pending referral after force-join and award 2 stars to the referrer."""
+        """Atomically verify a pending referral after force-join and award 2 stars once."""
         async with self._session_factory() as session:
-            stmt = select(ReferralEvent).where(
-                ReferralEvent.referred_user_id == referred_user_id,
-                ReferralEvent.status == "pending",
+            now = datetime.now(UTC)
+            upd_evt = (
+                update(ReferralEvent)
+                .where(
+                    ReferralEvent.referred_user_id == referred_user_id,
+                    ReferralEvent.status == "pending",
+                )
+                .values(
+                    status="verified",
+                    stars_awarded=STARS_PER_REFERRAL,
+                    verified_at=now,
+                )
             )
-            evt = (await session.execute(stmt)).scalar_one_or_none()
-            if evt is None:
+            res = await session.execute(upd_evt)
+            if int(getattr(res, "rowcount", 0) or 0) == 0:
+                await session.rollback()
                 return False, None, 0
 
-            referrer = await session.get(User, evt.referrer_user_id)
-            evt.status = "verified"
-            evt.stars_awarded = STARS_PER_REFERRAL
-            evt.verified_at = datetime.now(UTC)
-            if referrer is not None:
-                referrer.referral_count = int(referrer.referral_count or 0) + 1
-                referrer.referral_bonus_quota = int(referrer.referral_bonus_quota or 0) + 1
-                referrer.star_balance = int(referrer.star_balance or 0) + STARS_PER_REFERRAL
+            evt = (
+                await session.execute(
+                    select(ReferralEvent).where(
+                        ReferralEvent.referred_user_id == referred_user_id
+                    )
+                )
+            ).scalar_one_or_none()
+            if evt is None:
+                await session.rollback()
+                return False, None, 0
+
+            await session.execute(
+                update(User)
+                .where(User.telegram_user_id == evt.referrer_user_id)
+                .values(
+                    referral_count=User.referral_count + 1,
+                    referral_bonus_quota=User.referral_bonus_quota + 1,
+                    star_balance=User.star_balance + STARS_PER_REFERRAL,
+                )
+            )
             await session.commit()
             return True, evt.referrer_user_id, STARS_PER_REFERRAL
 

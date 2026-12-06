@@ -16,6 +16,7 @@ from redis.asyncio import Redis
 from bot.middlewares.auth_admin import AdminOnlyFilter
 from bot.middlewares.maintenance import is_bot_paused, set_bot_paused
 from bot.services.admin_telemetry import ProxyProbeResult, collect_live_telemetry
+from bot.services.telegram_retry import send_with_flood_guard
 from bot.ui.visuals import safe_edit_message
 from core.config import Settings
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
@@ -41,6 +42,60 @@ router.callback_query.filter(AdminOnlyFilter())
 
 # In-memory fallback for pending broadcast drafts when Redis is unavailable (e.g., unit tests).
 _PENDING_BROADCASTS: dict[str, tuple[int, str]] = {}
+_BROADCAST_CONSUME_LOCK = asyncio.Lock()
+_CONSUME_BROADCAST_LUA = """
+local raw = redis.call('GET', KEYS[1])
+if not raw then return {'MISSING', ''} end
+local sep = string.find(raw, ':', 1, true)
+if not sep then return {'MISSING', ''} end
+local owner = string.sub(raw, 1, sep - 1)
+if owner ~= ARGV[1] then return {'FORBIDDEN', ''} end
+redis.call('DEL', KEYS[1])
+return {'OK', string.sub(raw, sep + 1)}
+"""
+
+
+async def _consume_owned_broadcast_draft(
+    *,
+    tok: str,
+    uid: int,
+    redis_client: Redis | None,
+) -> tuple[str, str | None]:
+    """Atomically verify ownership and consume a broadcast draft ('OK'|'FORBIDDEN'|'MISSING')."""
+    if redis_client is not None:
+        key = f"adm:bc:{tok}"
+        if hasattr(redis_client, "eval"):
+            with contextlib.suppress(NotImplementedError):
+                res = await cast(Any, redis_client).eval(
+                    _CONSUME_BROADCAST_LUA, 1, key, str(uid)
+                )
+                if isinstance(res, (list, tuple)) and len(res) == 2:
+                    status = str(res[0])
+                    text = str(res[1]) if status == "OK" else None
+                    return status, text
+        async with _BROADCAST_CONSUME_LOCK:
+            raw_draft = await redis_client.get(key)
+            if not isinstance(raw_draft, str) or ":" not in raw_draft:
+                return "MISSING", None
+            owner_str, maybe_text = raw_draft.split(":", 1)
+            try:
+                draft_owner = int(owner_str)
+            except ValueError:
+                return "MISSING", None
+            if draft_owner != uid:
+                return "FORBIDDEN", None
+            await redis_client.delete(key)
+            return "OK", maybe_text
+
+    async with _BROADCAST_CONSUME_LOCK:
+        item = _PENDING_BROADCASTS.get(tok)
+        if item is None:
+            return "MISSING", None
+        draft_owner, draft_text = item
+        if draft_owner != uid:
+            return "FORBIDDEN", None
+        _PENDING_BROADCASTS.pop(tok, None)
+        return "OK", draft_text
 _SAFE_CACHE_PATTERNS: tuple[str, ...] = ("disc:*", "fj:member:*", "cb:*")
 _FEATURED_PROVIDER_IDS: tuple[str, ...] = ("terabox", "youtube", "instagram", "tiktok")
 
@@ -1241,35 +1296,19 @@ async def handle_admin_callback(
 
     if action.startswith("bc_no:"):
         tok = action.split(":", 1)[1]
-        draft_owner: int | None = None
-        draft_text: str | None = None
-        if redis_client is not None:
-            raw_draft = await redis_client.get(f"adm:bc:{tok}")
-            if isinstance(raw_draft, str) and ":" in raw_draft:
-                owner_str, maybe_text = raw_draft.split(":", 1)
-                with contextlib.suppress(ValueError):
-                    draft_owner = int(owner_str)
-                    draft_text = maybe_text
-        else:
-            item = _PENDING_BROADCASTS.get(tok)
-            if item is not None:
-                draft_owner, draft_text = item
-
-        if draft_text is None or draft_owner is None:
+        status_bc, _ = await _consume_owned_broadcast_draft(
+            tok=tok, uid=uid, redis_client=redis_client
+        )
+        if status_bc == "MISSING":
             with contextlib.suppress(TelegramBadRequest):
                 await callback.answer("Broadcast draft expired or unavailable.", show_alert=True)
             return
-        if draft_owner != uid:
+        if status_bc == "FORBIDDEN":
             with contextlib.suppress(TelegramBadRequest):
                 await callback.answer(
                     "Only the draft owner can cancel this broadcast.", show_alert=True
                 )
             return
-
-        if redis_client is not None:
-            await redis_client.delete(f"adm:bc:{tok}")
-        else:
-            _PENDING_BROADCASTS.pop(tok, None)
         await safe_edit_message(
             callback.message,
             f"📣 <b>Broadcast Cancelled</b>\n🛑 <b>CANCELLED</b> · Admin <code>{uid}</code>",
@@ -1293,35 +1332,19 @@ async def handle_admin_callback(
 
     if action.startswith(("bc_ok:", "bc_groups:", "bc_all:")):
         mode, tok = action.split(":", 1)
-        draft_owner = None
-        draft_text = None
-        if redis_client is not None:
-            raw_draft = await redis_client.get(f"adm:bc:{tok}")
-            if isinstance(raw_draft, str) and ":" in raw_draft:
-                owner_str, maybe_text = raw_draft.split(":", 1)
-                with contextlib.suppress(ValueError):
-                    draft_owner = int(owner_str)
-                    draft_text = maybe_text
-        else:
-            item = _PENDING_BROADCASTS.get(tok)
-            if item is not None:
-                draft_owner, draft_text = item
-
-        if draft_text is None or draft_owner is None:
+        status_bc, draft_text = await _consume_owned_broadcast_draft(
+            tok=tok, uid=uid, redis_client=redis_client
+        )
+        if status_bc == "MISSING" or draft_text is None:
             with contextlib.suppress(TelegramBadRequest):
                 await callback.answer("Broadcast draft expired or unavailable.", show_alert=True)
             return
-        if draft_owner != uid:
+        if status_bc == "FORBIDDEN":
             with contextlib.suppress(TelegramBadRequest):
                 await callback.answer(
                     "Only the draft owner can execute this broadcast.", show_alert=True
                 )
             return
-
-        if redis_client is not None:
-            await redis_client.delete(f"adm:bc:{tok}")
-        else:
-            _PENDING_BROADCASTS.pop(tok, None)
 
         bot = callback.bot
         if bot is None:
@@ -1395,6 +1418,12 @@ async def handle_admin_callback(
             cur = compat_registry.entries[pid].status
             target: ProviderStatus = "verified" if cur == "disabled" else "disabled"
             compat_registry.set_status(pid, target)
+            if redis_client is not None:
+                with contextlib.suppress(Exception):
+                    if target == "disabled":
+                        await cast(Any, redis_client).sadd("providers:disabled", pid)
+                    else:
+                        await cast(Any, redis_client).srem("providers:disabled", pid)
             if target == "verified" and circuit_breaker is not None:
                 circuit_breaker.reset(pid)
             if admin_repo is not None:
@@ -1455,24 +1484,23 @@ async def handle_admin_callback(
 
     if action == "drain_queues":
         drained = 0
+        inflight = 0
         if redis_client is not None:
-            r_client = cast(Any, redis_client)
-            for qkey in (DISCOVERY_QUEUE_KEY, BROWSER_DISCOVERY_QUEUE_KEY, PROCESSING_QUEUE_KEY):
-                with contextlib.suppress(Exception):
-                    qlen = int(await r_client.llen(qkey))
-                    if qlen > 0:
-                        await r_client.delete(qkey)
-                        drained += qlen
+            from core.queue.job_queue import RedisJobQueue
+
+            with contextlib.suppress(Exception):
+                drained, inflight = await RedisJobQueue(redis_client).drain_pending_queues()
         if admin_repo is not None:
             await admin_repo.record_audit_log(
                 admin_user_id=uid,
                 command="cb:drain_queues",
-                payload={"drained": drained},
+                payload={"drained": drained, "inflight": inflight},
             )
         card, kb = await _render_queue_panel(admin_repo, redis_client)
         await safe_edit_message(
             callback.message,
-            f"{card}\n\n🗑 Drained <b>{drained}</b> pending queued task(s).",
+            f"{card}\n\n🗑 Drained <b>{drained}</b> pending queued task(s) "
+            f"(<b>{inflight}</b> still in-flight).",
             reply_markup=kb,
         )
         with contextlib.suppress(TelegramBadRequest):
@@ -1555,13 +1583,31 @@ async def handle_admin_callback(
                 bot = callback.bot
                 if bot is not None and wd is not None:
                     status_word = "Approved" if approve else "Rejected (stars refunded)"
-                    with contextlib.suppress(Exception):
-                        await bot.send_message(
-                            chat_id=wd.user_id,
+                    target_bot = bot
+                    target_uid = wd.user_id
+                    target_amt = wd.amount_stars
+
+                    async def _send_wd_notify() -> object:
+                        return await target_bot.send_message(
+                            chat_id=target_uid,
                             text=(
                                 f"⭐ <b>Withdrawal #{wd_id} {status_word}</b>\n"
-                                f"Amount: <b>{wd.amount_stars} ⭐</b>"
+                                f"Amount: <b>{target_amt} ⭐</b>"
                             ),
+                        )
+
+                    sent_notify = await send_with_flood_guard(
+                        _send_wd_notify,
+                        scope="wd_notify",
+                        chat_id=target_uid,
+                        max_wait_seconds=5.0,
+                        retry_once=True,
+                    )
+                    if sent_notify is None:
+                        await admin_repo.record_audit_log(
+                            admin_user_id=uid,
+                            command="cb:wd_notify_failed",
+                            payload={"withdrawal_id": wd_id, "user_id": target_uid},
                         )
                 with contextlib.suppress(TelegramBadRequest):
                     await callback.answer("Approved" if approve else "Rejected & refunded")

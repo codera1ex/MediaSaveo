@@ -81,7 +81,12 @@ def _format_retention_duration(seconds: int) -> str:
     return "1 second" if seconds == 1 else f"{seconds} seconds"
 
 
-def classify_source(url: str, *, provider_id: str | None = None) -> SourceClassification:
+def classify_source(
+    url: str,
+    *,
+    provider_id: str | None = None,
+    terabox_retention_seconds: int = TERABOX_RETENTION_SECONDS,
+) -> SourceClassification:
     """Classify URL into normalized source name and core-platform safety policy."""
     host = (urlsplit(url).hostname or "").lower().rstrip(".")
     if host.startswith("www."):
@@ -105,7 +110,7 @@ def classify_source(url: str, *, provider_id: str | None = None) -> SourceClassi
         return SourceClassification(
             source_name="TeraBox",
             is_core_trusted=False,
-            auto_delete_seconds=TERABOX_RETENTION_SECONDS,
+            auto_delete_seconds=terabox_retention_seconds,
         )
 
     if other is not None:
