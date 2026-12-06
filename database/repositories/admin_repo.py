@@ -105,8 +105,43 @@ class AdminRepository:
                 "cached_entries": int(cached_entries or 0),
             }
 
+    async def backfill_groups_from_jobs(self) -> int:
+        """Backfill missing group_chats rows from historical/active jobs (chat_id < 0)."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(
+                    Job.chat_id,
+                    func.count(Job.id).filter(Job.status == "COMPLETED"),
+                )
+                .where(
+                    Job.chat_id < 0,
+                    ~Job.chat_id.in_(select(GroupChat.chat_id)),
+                )
+                .group_by(Job.chat_id)
+            )
+            rows = (await session.execute(stmt)).all()
+            if not rows:
+                return 0
+            now = datetime.now(UTC)
+            for cid, completed_cnt in rows:
+                session.add(
+                    GroupChat(
+                        chat_id=int(cid),
+                        title=None,
+                        chat_type="supergroup",
+                        is_active=True,
+                        total_downloads=int(completed_cnt or 0),
+                        today_downloads=0,
+                        joined_at=now,
+                        last_active_at=now,
+                    )
+                )
+            await session.commit()
+            return len(rows)
+
     async def list_group_chats(self, *, limit: int = 15) -> list[GroupChat]:
-        """Return tracked Telegram group/supergroup chats ordered by activity."""
+        """Return tracked Telegram group/supergroup chats, backfilling from jobs first."""
+        await self.backfill_groups_from_jobs()
         async with self._session_factory() as session:
             stmt = (
                 select(GroupChat)

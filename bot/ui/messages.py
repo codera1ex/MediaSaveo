@@ -18,45 +18,43 @@ def format_duration(seconds: int | None) -> str:
 
 
 def build_start_message(first_name: str | None = None) -> str:
-    """Build a short, point-to-point welcome card."""
+    """Build a short, clean quote-styled welcome card."""
     greeting = f"Hey <b>{escape(first_name)}</b>" if first_name else "Welcome"
     return (
         "<b>Media Saveo Bot</b>\n"
-        f"{greeting} — send any public link to download video, audio, or files.\n\n"
+        f"{greeting} — drop any public link to download video, audio, or files.\n\n"
         "<blockquote>"
-        "• <code>&lt;url&gt;</code> — Pick quality &amp; download\n"
-        "• <code>/audio &lt;url&gt;</code> — Fast MP3 audio\n"
-        "• <code>/referral</code> — Earn <b>2 ⭐</b> per invite\n"
-        "• <code>/status</code> — Active queue"
+        "• Fast HD video &amp; MP3 audio downloads\n"
+        "• Works in DM, Groups &amp; Inline mode\n"
+        "• Invite friends to earn <b>2 ⭐</b> per verified join"
         "</blockquote>"
     )
 
 
 def build_help_message() -> str:
-    """Build a short, point-to-point command guide."""
+    """Build a short, clean quote-styled guide card."""
     return (
         "<b>Help &amp; Usage</b>\n\n"
         "<blockquote>"
-        "• <code>&lt;url&gt;</code> — Download media\n"
-        "• <code>/audio &lt;url&gt;</code> — MP3 audio\n"
-        "• <code>/referral</code> — Invite &amp; earn stars\n"
-        "• <code>/status</code> / <code>/cancel</code> — Queue control"
+        "• Send any public link directly in chat\n"
+        "• Choose your preferred video quality or MP3 audio\n"
+        "• Tag this bot in groups or use inline mode anytime"
         "</blockquote>\n\n"
         "<blockquote>"
         "• Max file size: <code>2 GB</code>\n"
-        "• TeraBox files auto-delete in <code>1 hour</code>"
+        "• TeraBox files auto-delete after <code>1 hour</code>"
         "</blockquote>"
     )
 
 
 def build_limits_message() -> str:
-    """Build a short, point-to-point limits card."""
+    """Build a short, clean quote-styled limits card."""
     return (
         "<b>Limits &amp; Rules</b>\n\n"
         "<blockquote>"
-        "• Bot API: up to <b>50 MB</b> · MTProto: up to <b>2 GB</b>\n"
-        "• Active jobs: <b>2</b> per user\n"
-        "• TeraBox auto-delete: <b>1 hour</b>"
+        "• Standard delivery up to <b>50 MB</b> · Large files up to <b>2 GB</b>\n"
+        "• Up to <b>2</b> active downloads at a time\n"
+        "• TeraBox files auto-delete in <b>1 hour</b>"
         "</blockquote>"
     )
 
@@ -182,5 +180,6 @@ def build_referral_card(
         f"• Speed Boost: <b>+{boost}</b> req/min{pending_line}"
         "</blockquote>\n\n"
         f"<blockquote>{link_block}</blockquote>\n"
-        "<i>Stars credit once your friend joins the required channel. Use /withdraw to redeem.</i>"
+        "<i>Stars credit once your friend joins the required channel. "
+        "Tap Withdraw below to redeem.</i>"
     )

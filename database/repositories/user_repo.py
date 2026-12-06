@@ -422,3 +422,14 @@ class UserRepository:
                     grp.last_download_date = today_utc
                 grp.last_active_at = now
             await session.commit()
+
+    async def list_active_group_ids(self) -> list[int]:
+        """Return chat_ids of all active tracked groups for admin broadcast."""
+        async with self._session_factory() as session:
+            stmt = (
+                select(GroupChat.chat_id)
+                .where(GroupChat.is_active.is_(True))
+                .order_by(GroupChat.joined_at.asc())
+            )
+            result = await session.execute(stmt)
+            return [int(cid) for cid in result.scalars().all()]

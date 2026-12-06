@@ -64,6 +64,9 @@ def _admin_menu_keyboard(paused: bool) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🧹 Cache", callback_data="adm:cache"),
                 InlineKeyboardButton(text="🍪 Cookies", callback_data="adm:cookies"),
             ],
+            [
+                InlineKeyboardButton(text="📣 Broadcast", callback_data="adm:bc_help"),
+            ],
         ]
     )
 
@@ -889,6 +892,14 @@ async def handle_admin_broadcast(
     admin_id = message.from_user.id if message.from_user else 0
     token = secrets.token_urlsafe(6)
     recipient_count = await user_repo.count_users() if user_repo is not None else 0
+    group_count = 0
+    if user_repo is not None:
+        list_grp_fn = getattr(user_repo, "list_active_group_ids", None)
+        if callable(list_grp_fn):
+            res = list_grp_fn()
+            grp_ids = await res if inspect.isawaitable(res) else res
+            if isinstance(grp_ids, list):
+                group_count = len(grp_ids)
 
     if redis_client is not None:
         await redis_client.set(f"adm:bc:{token}", f"{admin_id}:{body}", ex=600)
@@ -899,18 +910,29 @@ async def handle_admin_broadcast(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="✅ Confirm Broadcast",
+                    text=f"✅ Users ({recipient_count})",
                     callback_data=f"adm:bc_ok:{token}",
+                ),
+                InlineKeyboardButton(
+                    text=f"💬 Groups ({group_count})",
+                    callback_data=f"adm:bc_groups:{token}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🌐 Both (Users + Groups)",
+                    callback_data=f"adm:bc_all:{token}",
                 ),
                 InlineKeyboardButton(
                     text="❌ Cancel",
                     callback_data=f"adm:bc_no:{token}",
                 ),
-            ]
+            ],
         ]
     )
     await message.answer(
-        f"📣 <b>Confirm Broadcast</b> · <b>{recipient_count}</b> recipients\n"
+        f"📣 <b>Confirm Broadcast</b> · Users: <b>{recipient_count}</b> · "
+        f"Groups: <b>{group_count}</b>\n"
         f"👤 Admin: <code>{admin_id}</code>\n"
         f"<blockquote>{escape(body[:500])}</blockquote>",
         reply_markup=kb,
@@ -1140,8 +1162,21 @@ async def handle_admin_callback(
             await callback.answer("Cancelled")
         return
 
-    if action.startswith("bc_ok:"):
-        tok = action.split(":", 1)[1]
+    if action == "bc_help":
+        await safe_edit_message(
+            callback.message,
+            "📣 <b>Broadcast to Users &amp; Groups</b>\n\n"
+            "<blockquote>Send <code>/broadcast &lt;your message&gt;</code> in this private chat.\n"
+            "You can choose <b>Users</b>, <b>Groups</b>, or <b>Both</b> "
+            "before sending.</blockquote>",
+            reply_markup=_admin_back_keyboard(),
+        )
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.answer()
+        return
+
+    if action.startswith(("bc_ok:", "bc_groups:", "bc_all:")):
+        mode, tok = action.split(":", 1)
         draft_owner: int | None = None
         draft_text: str | None = None
         if redis_client is not None:
@@ -1166,15 +1201,27 @@ async def handle_admin_callback(
                 await callback.answer("Bot unavailable.", show_alert=True)
             return
 
-        user_ids = await user_repo.list_broadcast_user_ids() if user_repo is not None else []
+        target_ids: list[int] = []
+        if user_repo is not None:
+            if mode in {"bc_ok", "bc_all"}:
+                target_ids.extend(await user_repo.list_broadcast_user_ids())
+            if mode in {"bc_groups", "bc_all"}:
+                list_grp_fn = getattr(user_repo, "list_active_group_ids", None)
+                if callable(list_grp_fn):
+                    res = list_grp_fn()
+                    grp_ids = await res if inspect.isawaitable(res) else res
+                    if isinstance(grp_ids, list):
+                        target_ids.extend(grp_ids)
+        target_ids = list(dict.fromkeys(target_ids))
+
         await safe_edit_message(
             callback.message,
-            f"📣 <b>Broadcasting...</b> · <b>{len(user_ids)}</b> recipients",
+            f"📣 <b>Broadcasting...</b> · <b>{len(target_ids)}</b> targets",
         )
 
         sent, blocked_skipped, failed = await execute_throttled_broadcast(
             bot=bot,
-            user_ids=user_ids,
+            user_ids=target_ids,
             text=draft_text,
         )
         if admin_repo is not None:
@@ -1182,7 +1229,8 @@ async def handle_admin_callback(
                 admin_user_id=uid,
                 command="/broadcast",
                 payload={
-                    "recipients": len(user_ids),
+                    "mode": mode,
+                    "recipients": len(target_ids),
                     "sent": sent,
                     "blocked_skipped": blocked_skipped,
                     "failed": failed,
@@ -1190,7 +1238,7 @@ async def handle_admin_callback(
             )
         await safe_edit_message(
             callback.message,
-            f"📣 <b>Broadcast Complete</b>\n"
+            f"📣 <b>Broadcast Complete</b> · Total: <b>{len(target_ids)}</b>\n"
             f"✅ Sent: <b>{sent}</b> · 🚫 Blocked/Skipped: <b>{blocked_skipped}</b> · "
             f"⚠️ Failed: <b>{failed}</b>\n"
             f"🧾 <b>LOGGED</b> · Admin <code>{uid}</code>",

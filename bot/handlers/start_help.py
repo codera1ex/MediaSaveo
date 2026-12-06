@@ -9,7 +9,7 @@ from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.filters import IS_MEMBER, IS_NOT_MEMBER, ChatMemberUpdatedFilter, Command, CommandStart
 from aiogram.types import CallbackQuery, ChatMemberUpdated, InlineKeyboardMarkup, Message
 from redis.asyncio import Redis
@@ -52,6 +52,8 @@ router = Router(name="start_help")
 _WELCOME_BANNER_PATH = DEFAULT_WELCOME_BANNER_PATH
 _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _CACHED_BOT_USERNAME: str | None = None
+_LAST_START_MSG_IDS: dict[int, int] = {}
+_LAST_START_TTL_SECONDS = 172_800
 
 
 def get_welcome_banner_path(settings: Settings | None = None) -> Path:
@@ -102,10 +104,10 @@ async def _send_welcome_card(
     bot: Bot | None = None,
     settings: Settings | None = None,
     redis_client: Redis | None = None,
-) -> None:
+) -> Message | None:
     """Send the welcome banner image with HTML caption, falling back to text if needed."""
     visual = resolve_welcome_banner(settings)
-    await send_visual_card(
+    return await send_visual_card(
         chat_id=chat_id,
         text=caption,
         reply_markup=reply_markup,
@@ -115,6 +117,61 @@ async def _send_welcome_card(
         redis_client=redis_client,
         cache_key="welcome_banner",
     )
+
+
+async def _delete_previous_dm_start_message(
+    *,
+    bot: Bot | None,
+    chat_id: int,
+    user_id: int,
+    redis_client: Redis | None,
+) -> None:
+    """Delete the user's previous bot /start message in private DM if known."""
+    if bot is None:
+        return
+    prev_msg_id: int | None = None
+    if redis_client is not None:
+        with contextlib.suppress(Exception):
+            raw = await redis_client.get(f"last_start_msg:{user_id}")
+            if isinstance(raw, str) and raw.strip().isdigit():
+                prev_msg_id = int(raw.strip())
+    if prev_msg_id is None:
+        prev_msg_id = _LAST_START_MSG_IDS.pop(user_id, None)
+    else:
+        _LAST_START_MSG_IDS.pop(user_id, None)
+
+    if prev_msg_id is None:
+        return
+    del_fn = getattr(bot, "delete_message", None)
+    if callable(del_fn):
+        with contextlib.suppress(TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter):
+            res = del_fn(chat_id=chat_id, message_id=prev_msg_id)
+            if inspect.isawaitable(res):
+                await res
+
+
+async def _save_dm_start_message_id(
+    *,
+    user_id: int,
+    sent_msg: Message | None,
+    redis_client: Redis | None,
+) -> None:
+    """Persist the latest bot /start message ID for clean deletion on re-/start."""
+    if sent_msg is None:
+        return
+    msg_id = getattr(sent_msg, "message_id", None)
+    if not isinstance(msg_id, int) or msg_id <= 0:
+        return
+    if len(_LAST_START_MSG_IDS) >= 5000:
+        _LAST_START_MSG_IDS.clear()
+    _LAST_START_MSG_IDS[user_id] = msg_id
+    if redis_client is not None:
+        with contextlib.suppress(Exception):
+            await redis_client.set(
+                f"last_start_msg:{user_id}",
+                str(msg_id),
+                ex=_LAST_START_TTL_SECONDS,
+            )
 
 
 async def _maybe_send_admin_start_alert(
@@ -307,6 +364,12 @@ async def handle_start(
         )
 
     if message.from_user is not None and not is_group:
+        await _delete_previous_dm_start_message(
+            bot=bot,
+            chat_id=message.chat.id,
+            user_id=message.from_user.id,
+            redis_client=redis_client,
+        )
         tasks: list[Any] = [
             _maybe_send_admin_start_alert(
                 bot=bot,
@@ -362,7 +425,13 @@ async def handle_start(
                     referrer_code=start_payload if ref_id is not None else None,
                 )
             )
-        await asyncio.gather(*tasks)
+        results = await asyncio.gather(*tasks)
+        sent_welcome = results[1] if len(results) > 1 else None
+        await _save_dm_start_message_id(
+            user_id=message.from_user.id,
+            sent_msg=sent_welcome,
+            redis_client=redis_client,
+        )
     else:
         await _send_welcome_card(
             chat_id=message.chat.id,
