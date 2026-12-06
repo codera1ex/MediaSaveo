@@ -66,6 +66,7 @@ from core.queue.job_queue import (
     RedisJobQueue,
     is_request_stale,
 )
+from core.queue.metrics import record_pipeline_outcome
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
@@ -414,6 +415,15 @@ async def process_media_task(
             await _schedule_safety_autodelete()
             await _purge_job_records()
             await _emit("Completed", title=item_title, percent=100.0, completed=True)
+            _spawn_bg(
+                record_pipeline_outcome(
+                    getattr(queue, "_redis", None),
+                    completed=True,
+                    cache_hit=True,
+                    job_id=task.job_id,
+                    user_id=task.user_id,
+                )
+            )
             exec_ms = round((time.perf_counter() - pipeline_started) * 1000.0, 2)
             rounded_db_ms = round(db_ms, 2)
             logger.info(
@@ -843,6 +853,15 @@ async def process_media_task(
         await _schedule_safety_autodelete()
         await _purge_job_records()
         await _emit("Completed", title=item_title, percent=100.0, completed=True)
+        _spawn_bg(
+            record_pipeline_outcome(
+                getattr(queue, "_redis", None),
+                completed=True,
+                cache_hit=used_cache_hit,
+                job_id=task.job_id,
+                user_id=task.user_id,
+            )
+        )
         if task.chat_id < 0 and user_repo is not None:
             rec_grp = getattr(user_repo, "record_group_download", None)
             if callable(rec_grp):
@@ -901,10 +920,32 @@ async def process_media_task(
             error_code=exc.code.value,
             error=str(exc),
         )
+        _spawn_bg(
+            record_pipeline_outcome(
+                getattr(queue, "_redis", None),
+                completed=False,
+                job_id=task.job_id,
+                user_id=task.user_id,
+                error_code=exc.code.value,
+                error_message=exc.user_message,
+                url=task.source_url,
+            )
+        )
         await _emit("Failed", detail=exc.user_message, completed=True)
     except Exception:
         logger.exception("processing_worker_unhandled_error", job_id=task.job_id)
         safe_msg = get_user_safe_message(ErrorCode.PROCESSING_FAILED)
+        _spawn_bg(
+            record_pipeline_outcome(
+                getattr(queue, "_redis", None),
+                completed=False,
+                job_id=task.job_id,
+                user_id=task.user_id,
+                error_code=ErrorCode.PROCESSING_FAILED.value,
+                error_message=safe_msg,
+                url=task.source_url,
+            )
+        )
         await _emit("Failed", detail=safe_msg, completed=True)
     finally:
         if bg_tasks:

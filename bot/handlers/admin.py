@@ -5,6 +5,7 @@ import contextlib
 import inspect
 import secrets
 from html import escape
+from typing import Any, cast
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
@@ -19,7 +20,16 @@ from bot.ui.visuals import safe_edit_message
 from core.config import Settings
 from core.providers.compatibility_registry import CompatibilityRegistry, ProviderStatus
 from core.queue.circuit_breaker import ProviderCircuitBreaker
-from core.queue.job_queue import DISCOVERY_QUEUE_KEY, PROCESSING_QUEUE_KEY
+from core.queue.job_queue import (
+    BROWSER_DISCOVERY_QUEUE_KEY,
+    DISCOVERY_QUEUE_KEY,
+    PROCESSING_QUEUE_KEY,
+)
+from core.queue.metrics import (
+    clear_recent_failures,
+    read_pipeline_metrics_24h,
+    read_recent_failures,
+)
 from core.security.cookies import validate_netscape_cookies_file
 from database.models import Job, User
 from database.repositories.admin_repo import AdminRepository
@@ -109,6 +119,40 @@ def _format_proxy_line(name: str, probe: ProxyProbeResult) -> str:
     return f"• {name}: {icon} <code>{escape(probe.label)}</code>"
 
 
+async def _count_redis_active_jobs(redis_client: Redis | None) -> int:
+    """Count active jobs currently holding Redis per-user concurrency slots."""
+    if redis_client is None:
+        return 0
+    scan_iter = getattr(redis_client, "scan_iter", None)
+    scard_fn = getattr(redis_client, "scard", None)
+    if not callable(scan_iter) or not callable(scard_fn):
+        return 0
+    total = 0
+    with contextlib.suppress(Exception):
+        async for key in scan_iter(match="active_jobs:user:*", count=200):
+            cnt_res = scard_fn(key)
+            cnt = int(await cnt_res if inspect.isawaitable(cnt_res) else cnt_res)
+            total += cnt
+    return total
+
+
+async def _get_queue_depths(redis_client: Redis | None) -> tuple[int, int, int]:
+    """Return (disc_len, browser_disc_len, proc_len) safely."""
+    if redis_client is None:
+        return 0, 0, 0
+    llen_fn = getattr(redis_client, "llen", None)
+    if not callable(llen_fn):
+        return 0, 0, 0
+    vals: list[int] = []
+    for key in (DISCOVERY_QUEUE_KEY, BROWSER_DISCOVERY_QUEUE_KEY, PROCESSING_QUEUE_KEY):
+        with contextlib.suppress(Exception):
+            res = llen_fn(key)
+            vals.append(int(await res if inspect.isawaitable(res) else res))
+            continue
+        vals.append(0)
+    return vals[0], vals[1], vals[2]
+
+
 async def _render_stats_card(
     admin_repo: AdminRepository | None,
     redis_client: Redis | None,
@@ -147,9 +191,15 @@ async def _render_stats_card(
         }
     )
     reg_count = len(compat_registry.entries) if compat_registry is not None else 0
-    jobs_24h = int(stats.get("total_jobs_24h", 0))
-    done_24h = int(stats.get("completed_jobs_24h", 0))
-    failed_24h = int(stats.get("failed_jobs_24h", 0))
+    redis_metrics, redis_active = await asyncio.gather(
+        read_pipeline_metrics_24h(redis_client),
+        _count_redis_active_jobs(redis_client),
+    )
+    jobs_24h = max(int(stats.get("total_jobs_24h", 0)), redis_metrics["total_jobs_24h"])
+    done_24h = max(int(stats.get("completed_jobs_24h", 0)), redis_metrics["completed_jobs_24h"])
+    failed_24h = max(int(stats.get("failed_jobs_24h", 0)), redis_metrics["failed_jobs_24h"])
+    cache_hits_24h = max(int(stats.get("cache_hits_24h", 0)), redis_metrics["cache_hits_24h"])
+    active_jobs = max(int(stats.get("active_jobs", 0)), redis_active)
     fail_pct = round((failed_24h / jobs_24h) * 100.0, 1) if jobs_24h > 0 else 0.0
     tg_ping = f"{telemetry.telegram_api_ms}ms" if telemetry.telegram_api_ms is not None else "n/a"
     redis_ping = f"{telemetry.redis_ping_ms}ms" if telemetry.redis_ping_ms is not None else "n/a"
@@ -170,8 +220,8 @@ async def _render_stats_card(
         "<b>Daily Downloads &amp; Pipeline</b>",
         f"• Jobs (24h): <b>{jobs_24h}</b> · Done: <b>{done_24h}</b> · "
         f"Failed: <b>{failed_24h}</b> ({fail_pct}%)",
-        f"• Cache Hits: <b>{stats.get('cache_hits_24h', 0)}</b> · "
-        f"Active: <b>{stats.get('active_jobs', 0)}</b> · Registry: <b>{reg_count}</b>",
+        f"• Cache Hits: <b>{cache_hits_24h}</b> · "
+        f"Active: <b>{active_jobs}</b> · Registry: <b>{reg_count}</b>",
         "",
         "<b>Live System &amp; Proxies</b>",
         f"• Speed: <code>{telemetry.speed_mbps} Mbps</code>",
@@ -180,12 +230,18 @@ async def _render_stats_card(
         _format_proxy_line("YT Proxy", telemetry.yt_proxy),
         _format_proxy_line("TeraBox Proxy", telemetry.terabox_proxy),
     ]
+    err_codes_list: list[str] = []
     if admin_repo is not None:
         maybe_errors = admin_repo.list_recent_errors(limit=3)
         recent_errors = await maybe_errors if inspect.isawaitable(maybe_errors) else []
-        if recent_errors:
-            err_codes = ", ".join(escape(e.error_code or "FAILED") for e in recent_errors)
-            lines.append(f"⚠️ Recent errors: <code>{err_codes}</code>")
+        err_codes_list.extend(escape(e.error_code or "FAILED") for e in recent_errors)
+    if not err_codes_list and redis_client is not None:
+        redis_errs = await read_recent_failures(redis_client, limit=3)
+        err_codes_list.extend(
+            escape(str(item.get("error_code") or "FAILED")) for item in redis_errs
+        )
+    if err_codes_list:
+        lines.append(f"⚠️ Recent errors: <code>{', '.join(err_codes_list[:3])}</code>")
     return "\n".join(lines)
 
 
@@ -289,7 +345,11 @@ async def _render_queue_panel(
     admin_repo: AdminRepository | None,
     redis_client: Redis | None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    _, disc_q, proc_q = await _safe_redis_ping(redis_client)
+    (disc_q, browser_q, proc_q), redis_active, redis_failures = await asyncio.gather(
+        _get_queue_depths(redis_client),
+        _count_redis_active_jobs(redis_client),
+        read_recent_failures(redis_client, limit=5),
+    )
     active_jobs = await admin_repo.list_active_jobs(limit=5) if admin_repo is not None else []
     failed_fn = getattr(admin_repo, "list_failed_jobs", None) if admin_repo is not None else None
     failed_jobs: list[Job] = []
@@ -301,8 +361,9 @@ async def _render_queue_panel(
         "⚙️ <b>Queue &amp; Maintenance</b>",
         "",
         "<blockquote>",
-        f"• Redis Queues: disc=<b>{disc_q}</b>, proc=<b>{proc_q}</b>",
-        f"• Active DB Jobs: <b>{len(active_jobs)}</b> · Recent Failed: <b>{len(failed_jobs)}</b>",
+        f"• Redis Queues: disc=<b>{disc_q}</b> · browser=<b>{browser_q}</b> · proc=<b>{proc_q}</b>",
+        f"• Active Jobs: DB=<b>{len(active_jobs)}</b> · Redis Slots=<b>{redis_active}</b>",
+        f"• Recorded Failures: DB=<b>{len(failed_jobs)}</b> · Recent=<b>{len(redis_failures)}</b>",
     ]
     for job in active_jobs[:3]:
         lines.append(
@@ -323,7 +384,10 @@ async def _render_queue_panel(
                 InlineKeyboardButton(text="Clear Stuck (>30m)", callback_data="adm:clear_stuck"),
             ],
             [
+                InlineKeyboardButton(text="Drain Queues", callback_data="adm:drain_queues"),
                 InlineKeyboardButton(text="Refresh Queue", callback_data="adm:queue"),
+            ],
+            [
                 InlineKeyboardButton(text="<< Control Center", callback_data="adm:stats"),
             ],
         ]
@@ -406,28 +470,54 @@ async def _render_groups_panel(
 
 async def _render_failures_panel(
     admin_repo: AdminRepository | None,
+    redis_client: Redis | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     errors: list[Job] = []
     if admin_repo is not None:
         res = admin_repo.list_recent_errors(limit=8)
         errors = await res if inspect.isawaitable(res) else list(res)
 
+    redis_errors = await read_recent_failures(redis_client, limit=8)
+    entries: list[str] = []
+    seen_ids: set[str] = set()
+
+    for job in errors:
+        jid = str(getattr(job, "id", ""))
+        if jid:
+            seen_ids.add(jid)
+        code = escape(str(getattr(job, "error_code", None) or "FAILED"))
+        prov = escape(str(getattr(job, "provider_id", None) or "unknown"))
+        msg = escape(str(getattr(job, "error_message", None) or "No details")[:80])
+        entries.append(
+            f"• <code>{code}</code> [<code>{prov}</code>] user <code>{job.user_id}</code>: {msg}"
+        )
+
+    for item in redis_errors:
+        jid = str(item.get("job_id") or "")
+        if jid and jid in seen_ids:
+            continue
+        code = escape(str(item.get("error_code") or "FAILED"))
+        prov = escape(str(item.get("provider_id") or "unknown"))
+        uid_val = item.get("user_id", 0)
+        msg = escape(str(item.get("error_message") or "No details")[:80])
+        ts_val = escape(str(item.get("ts") or ""))
+        url_val = escape(str(item.get("url") or "")[:60])
+        suffix = f" ({ts_val})" if ts_val else ""
+        url_part = f" · <code>{url_val}</code>" if url_val else ""
+        entries.append(
+            f"• <code>{code}</code> [<code>{prov}</code>] user <code>{uid_val}</code>"
+            f"{suffix}: {msg}{url_part}"
+        )
+
     lines = [
-        f"⚠️ <b>Recent Failures &amp; Diagnostics</b> · <b>{len(errors)}</b>",
+        f"⚠️ <b>Recent Failures &amp; Diagnostics</b> · <b>{len(entries)}</b>",
         "",
         "<blockquote>",
     ]
-    if not errors:
+    if not entries:
         lines.append("✅ No recent failed jobs recorded.")
     else:
-        for job in errors:
-            code = escape(str(getattr(job, "error_code", None) or "FAILED"))
-            prov = escape(str(getattr(job, "provider_id", None) or "unknown"))
-            msg = escape(str(getattr(job, "error_message", None) or "No details")[:80])
-            lines.append(
-                f"• <code>{code}</code> [<code>{prov}</code>] user <code>{job.user_id}</code>: "
-                f"{msg}"
-            )
+        lines.extend(entries[:8])
     lines.append("</blockquote>")
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -647,9 +737,10 @@ async def handle_admin_groups(
 async def handle_admin_failures(
     message: Message,
     admin_repo: AdminRepository | None = None,
+    redis_client: Redis | None = None,
 ) -> None:
     """Display recent failed jobs with provider and error diagnostics."""
-    card, kb = await _render_failures_panel(admin_repo)
+    card, kb = await _render_failures_panel(admin_repo, redis_client)
     await message.answer(card, reply_markup=kb)
 
 
@@ -1306,21 +1397,49 @@ async def handle_admin_callback(
         return
 
     if action == "clear_failed":
-        removed = await admin_repo.clear_failed_jobs() if admin_repo is not None else 0
+        removed_db = await admin_repo.clear_failed_jobs() if admin_repo is not None else 0
+        removed_redis = await clear_recent_failures(redis_client)
+        removed = removed_db + removed_redis
         if admin_repo is not None:
             await admin_repo.record_audit_log(
                 admin_user_id=uid,
                 command="cb:clear_failed",
-                payload={"removed": removed},
+                payload={"removed_db": removed_db, "removed_redis": removed_redis},
             )
         card, kb = await _render_queue_panel(admin_repo, redis_client)
         await safe_edit_message(
             callback.message,
-            f"{card}\n\n🧹 Cleared <b>{removed}</b> failed job(s).",
+            f"{card}\n\n🧹 Cleared <b>{removed}</b> failed record(s).",
             reply_markup=kb,
         )
         with contextlib.suppress(TelegramBadRequest):
-            await callback.answer(f"Cleared {removed} failed job(s)")
+            await callback.answer(f"Cleared {removed} failed record(s)")
+        return
+
+    if action == "drain_queues":
+        drained = 0
+        if redis_client is not None:
+            r_client = cast(Any, redis_client)
+            for qkey in (DISCOVERY_QUEUE_KEY, BROWSER_DISCOVERY_QUEUE_KEY, PROCESSING_QUEUE_KEY):
+                with contextlib.suppress(Exception):
+                    qlen = int(await r_client.llen(qkey))
+                    if qlen > 0:
+                        await r_client.delete(qkey)
+                        drained += qlen
+        if admin_repo is not None:
+            await admin_repo.record_audit_log(
+                admin_user_id=uid,
+                command="cb:drain_queues",
+                payload={"drained": drained},
+            )
+        card, kb = await _render_queue_panel(admin_repo, redis_client)
+        await safe_edit_message(
+            callback.message,
+            f"{card}\n\n🗑 Drained <b>{drained}</b> pending queued task(s).",
+            reply_markup=kb,
+        )
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.answer(f"Drained {drained} queued task(s)")
         return
 
     if action == "clear_stuck":
@@ -1360,7 +1479,7 @@ async def handle_admin_callback(
         return
 
     if action == "failures":
-        card, kb = await _render_failures_panel(admin_repo)
+        card, kb = await _render_failures_panel(admin_repo, redis_client)
         await safe_edit_message(callback.message, card, reply_markup=kb)
         with contextlib.suppress(TelegramBadRequest):
             await callback.answer()

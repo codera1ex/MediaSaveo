@@ -33,12 +33,14 @@ _FILE_ID_CACHE_TTL_SECONDS = 86_400
 # In-memory caches: (resolved_at, input_file) and cache_key -> telegram_file_id
 _ASSET_CACHE: dict[tuple[str, str, str], tuple[float, FSInputFile | URLInputFile | None]] = {}
 _VISUAL_FILE_ID_CACHE: dict[str, str] = {}
+_VISUAL_FILE_SIG_CACHE: dict[str, str] = {}
 
 
 def clear_visual_caches() -> None:
     """Clear in-memory visual asset and Telegram file_id caches (used in tests)."""
     _ASSET_CACHE.clear()
     _VISUAL_FILE_ID_CACHE.clear()
+    _VISUAL_FILE_SIG_CACHE.clear()
 
 
 def _asset_cache_key(
@@ -171,15 +173,26 @@ async def safe_edit_message(
         return False
 
 
-async def _get_cached_file_id(cache_key: str, redis_client: Redis | None) -> str | None:
+async def _get_cached_file_id(
+    cache_key: str,
+    redis_client: Redis | None,
+    *,
+    file_sig: str | None = None,
+) -> str | None:
     mem = _VISUAL_FILE_ID_CACHE.get(cache_key)
-    if mem:
+    if mem and (file_sig is None or _VISUAL_FILE_SIG_CACHE.get(cache_key) == file_sig):
         return mem
     if redis_client is not None:
         with contextlib.suppress(Exception):
+            if file_sig is not None:
+                sig_val = await redis_client.get(f"visual:file_sig:{cache_key}")
+                if not isinstance(sig_val, str) or sig_val.strip() != file_sig:
+                    return None
             val = await redis_client.get(f"visual:file_id:{cache_key}")
             if isinstance(val, str) and val.strip():
                 _VISUAL_FILE_ID_CACHE[cache_key] = val.strip()
+                if file_sig is not None:
+                    _VISUAL_FILE_SIG_CACHE[cache_key] = file_sig
                 return val.strip()
     return None
 
@@ -188,6 +201,8 @@ async def _store_cached_file_id(
     cache_key: str,
     sent: Message | None,
     redis_client: Redis | None,
+    *,
+    file_sig: str | None = None,
 ) -> None:
     if sent is None:
         return
@@ -200,7 +215,10 @@ async def _store_cached_file_id(
     cleaned = file_id.strip()
     if len(_VISUAL_FILE_ID_CACHE) >= 128:
         _VISUAL_FILE_ID_CACHE.clear()
+        _VISUAL_FILE_SIG_CACHE.clear()
     _VISUAL_FILE_ID_CACHE[cache_key] = cleaned
+    if file_sig is not None:
+        _VISUAL_FILE_SIG_CACHE[cache_key] = file_sig
     if redis_client is not None:
         with contextlib.suppress(Exception):
             await redis_client.set(
@@ -208,13 +226,23 @@ async def _store_cached_file_id(
                 cleaned,
                 ex=_FILE_ID_CACHE_TTL_SECONDS,
             )
+            if file_sig is not None:
+                await redis_client.set(
+                    f"visual:file_sig:{cache_key}",
+                    file_sig,
+                    ex=_FILE_ID_CACHE_TTL_SECONDS,
+                )
 
 
 async def _evict_cached_file_id(cache_key: str, redis_client: Redis | None) -> None:
     _VISUAL_FILE_ID_CACHE.pop(cache_key, None)
+    _VISUAL_FILE_SIG_CACHE.pop(cache_key, None)
     if redis_client is not None:
         with contextlib.suppress(Exception):
-            await redis_client.delete(f"visual:file_id:{cache_key}")
+            await redis_client.delete(
+                f"visual:file_id:{cache_key}",
+                f"visual:file_sig:{cache_key}",
+            )
 
 
 async def send_visual_card(
@@ -236,7 +264,17 @@ async def send_visual_card(
             getattr(visual, "url", None),
             None,
         )
-        cached_fid = await _get_cached_file_id(resolved_key, redis_client)
+        file_sig: str | None = None
+        visual_path = getattr(visual, "path", None)
+        if visual_path is not None:
+            with contextlib.suppress(OSError):
+                st = Path(visual_path).stat()
+                file_sig = f"{st.st_mtime_ns}:{st.st_size}"
+        cached_fid = await _get_cached_file_id(
+            resolved_key,
+            redis_client,
+            file_sig=file_sig,
+        )
         photo_candidates: list[str | FSInputFile | URLInputFile] = (
             [cached_fid, visual] if cached_fid else [visual]
         )
@@ -289,7 +327,12 @@ async def send_visual_card(
 
                 if sent is not None:
                     if not cached_fid or idx > 0:
-                        await _store_cached_file_id(resolved_key, sent, redis_client)
+                        await _store_cached_file_id(
+                            resolved_key,
+                            sent,
+                            redis_client,
+                            file_sig=file_sig,
+                        )
                     return sent
                 if cached_fid and idx == 0:
                     await _evict_cached_file_id(resolved_key, redis_client)

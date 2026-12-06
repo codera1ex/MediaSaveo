@@ -31,6 +31,7 @@ from core.queue.job_queue import (
     RedisJobQueue,
     is_request_stale,
 )
+from core.queue.metrics import record_pipeline_outcome
 from core.queue.redis_client import close_redis_client, get_redis_client_from_settings
 from core.runtime import install_shutdown_signals
 from core.security.cookies import log_cookies_startup_status
@@ -198,7 +199,16 @@ async def process_discovery_task(
             total_ms=round(queue_wait_ms + discovery_ms, 2),
         )
         return result
-    except MediaSaveoError:
+    except MediaSaveoError as exc:
+        await record_pipeline_outcome(
+            getattr(queue, "_redis", None),
+            completed=False,
+            job_id=task.job_id,
+            user_id=task.user_id,
+            error_code=exc.code.value,
+            error_message=exc.user_message,
+            url=task.url,
+        )
         await _purge_discovery_records(
             job_repo=job_repo,
             queue=queue,
@@ -206,7 +216,16 @@ async def process_discovery_task(
             url_hash=url_hash,
         )
         return None
-    except Exception:
+    except Exception as exc:
+        await record_pipeline_outcome(
+            getattr(queue, "_redis", None),
+            completed=False,
+            job_id=task.job_id,
+            user_id=task.user_id,
+            error_code="DISCOVERY_ERROR",
+            error_message=str(exc)[:160],
+            url=task.url,
+        )
         await _purge_discovery_records(
             job_repo=job_repo,
             queue=queue,
