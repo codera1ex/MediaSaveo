@@ -68,5 +68,32 @@
     "requires_browser": false,
     "status": "verified",
     "ie_name": "TwitchClips"
+  },
+  {
+    "provider_id": "terabox",
+    "display_name": "TeraBox",
+    "tier": "tier1",
+    "domains": [
+      "terabox.com",
+      "1024terabox.com",
+      "1024tera.com",
+      "teraboxapp.com",
+      "teraboxlink.com",
+      "terasharelink.com",
+      "teraboxshare.com",
+      "teraboxurl.com",
+      "mirrobox.com",
+      "nephobox.com",
+      "freeterabox.com",
+      "4funbox.com",
+      "4funbox.co",
+      "momerybox.com",
+      "tibibox.com",
+      "dubox.com"
+    ],
+    "capabilities": ["video", "audio", "image", "document"],
+    "requires_browser": false,
+    "status": "verified",
+    "ie_name": "TeraBox"
   }
 ]

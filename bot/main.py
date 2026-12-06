@@ -24,6 +24,7 @@ from core.providers.compatibility_registry import CompatibilityRegistry
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
 from core.providers.registry import ProviderRegistry
+from core.providers.terabox_provider import TeraboxProvider
 from core.providers.webpage_fallback import close_shared_http_client, set_redirect_cache_redis
 from core.providers.ytdlp_adapter import YtDlpAdapter, log_ytdlp_js_startup_status
 from core.queue.circuit_breaker import ProviderCircuitBreaker
@@ -215,6 +216,18 @@ async def run_bot() -> None:
     compat_registry = CompatibilityRegistry.load_from_manifests()
     circuit_breaker = ProviderCircuitBreaker()
 
+    terabox_provider = TeraboxProvider(
+        operator_terabox_cookie=(
+            settings.operator_terabox_cookie.get_secret_value()
+            if settings.operator_terabox_cookie
+            else None
+        ),
+        operator_terabox_proxy_url=settings.operator_terabox_proxy_url,
+        allow_non_standard_ports=settings.allow_non_standard_ports,
+        max_redirect_hops=settings.max_redirect_hops,
+        max_file_size_bytes=settings.max_file_size_bytes,
+        download_timeout_seconds=settings.download_timeout_seconds,
+    )
     registry = ProviderRegistry(
         [
             DirectMediaAdapter(
@@ -222,6 +235,7 @@ async def run_bot() -> None:
                 max_redirect_hops=settings.max_redirect_hops,
                 max_file_size_bytes=settings.max_file_size_bytes,
             ),
+            terabox_provider,
             YtDlpAdapter(
                 operator_cookies_path=settings.operator_cookies_path,
                 operator_po_token=(
@@ -306,6 +320,7 @@ async def run_bot() -> None:
         with contextlib.suppress(asyncio.CancelledError):
             await listener_task
         await bot.session.close()
+        await terabox_provider.aclose()
         await close_shared_http_client()
         await close_redis_client()
         await engine.dispose()
