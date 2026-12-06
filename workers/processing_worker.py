@@ -11,12 +11,11 @@ from typing import Any
 from uuid import UUID
 
 from aiogram import Bot
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import InlineKeyboardMarkup
 
 from bot.keyboards.media import build_post_delivery_keyboard
+from bot.services.bot_factory import build_bot_from_settings
 from bot.services.callback_store import RedisCallbackStore
 from bot.services.channel_logs import send_download_log
 from bot.services.delivery_transport import AiogramDeliveryTransport
@@ -947,10 +946,7 @@ async def run_processing_worker(*, max_concurrent_jobs: int = 3) -> None:
     set_redirect_cache_redis(redis_client)
     queue = RedisJobQueue(redis_client)
 
-    bot = Bot(
-        token=settings.bot_token.get_secret_value(),
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    bot = build_bot_from_settings(settings)
 
     mtproto: BotTokenMTProtoUploader | None = None
     api_hash_val = (

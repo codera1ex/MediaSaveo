@@ -7,8 +7,6 @@ import time
 from pathlib import Path
 
 from aiogram import Bot
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
 from aiogram.exceptions import (
     TelegramBadRequest,
     TelegramForbiddenError,
@@ -17,6 +15,7 @@ from aiogram.exceptions import (
 )
 from redis.asyncio import Redis
 
+from bot.services.bot_factory import build_bot_from_settings
 from core.config import get_settings
 from core.delivery.auto_delete import pop_due_autodeletes
 from core.logging import configure_logging, get_logger
@@ -114,10 +113,7 @@ async def run_cleanup_worker(interval_seconds: int = 900) -> None:
     cache_repo = MediaCacheRepository(session_factory)
     redis_client = get_redis_client_from_settings(settings)
     queue = RedisJobQueue(redis_client)
-    bot = Bot(
-        token=settings.bot_token.get_secret_value(),
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    bot = build_bot_from_settings(settings)
 
     stop_event = asyncio.Event()
     install_shutdown_signals(stop_event)

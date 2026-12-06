@@ -106,10 +106,55 @@ def is_telegram_native_mp4(probe: MediaProbeResult) -> bool:
     acodec = (probe.audio_codec or "").lower()
     fmt = (probe.format_name or "").lower()
 
-    v_ok = vcodec in {"h264", "avc1"}
+    v_ok = vcodec in {"h264", "avc1", "hevc", "h265", "hev1", "hvc1", "av1", "av01"}
     a_ok = acodec in {"", "aac", "mp3"}
-    container_ok = any(token in fmt for token in ("mp4", "mov", "m4a", "matroska", "mpegts"))
+    container_ok = any(
+        token in fmt for token in ("mp4", "mov", "m4a", "matroska", "webm", "mpegts")
+    )
     return v_ok and a_ok and container_ok
+
+
+def _has_faststart_moov_header(input_path: Path) -> bool:
+    """Return True if input_path starts with an MP4 ftyp box and moov before mdat."""
+    try:
+        with input_path.open("rb") as fh:
+            head = fh.read(65_536)
+    except OSError:
+        return False
+    if len(head) < 16 or head[4:8] != b"ftyp":
+        return False
+    moov_idx = head.find(b"moov")
+    if moov_idx == -1:
+        return False
+    mdat_idx = head.find(b"mdat")
+    return mdat_idx == -1 or moov_idx < mdat_idx
+
+
+def _is_ready_mp4_passthrough(
+    input_path: Path,
+    probe: MediaProbeResult,
+    *,
+    output_kind: OutputKind,
+    clip_range: ClipRange | None,
+    max_file_size_bytes: int,
+) -> bool:
+    """Return True when input_path is already a valid Telegram-ready faststart MP4."""
+    if output_kind != OutputKind.VIDEO_MP4 or clip_range is not None:
+        return False
+    if input_path.suffix.lower() != ".mp4":
+        return False
+    fmt = (probe.format_name or "").lower()
+    if "mp4" not in fmt and "mov" not in fmt:
+        return False
+    if not is_telegram_native_mp4(probe):
+        return False
+    if not _has_faststart_moov_header(input_path):
+        return False
+    try:
+        size = input_path.stat().st_size
+    except OSError:
+        return False
+    return 0 < size <= max_file_size_bytes
 
 
 _IMAGE_MIME_BY_MAGIC: dict[str, str] = {
@@ -355,7 +400,7 @@ class FFmpegProcessor:
                 cmd.extend(["-c", "copy", "-movflags", "+faststart", str(output_path)])
                 return cmd, True
             vcodec = (probe.video_codec or "").lower()
-            if vcodec in {"h264", "avc1"}:
+            if vcodec in {"h264", "avc1", "hevc", "h265", "hev1", "hvc1", "av1", "av01"}:
                 cmd.extend(
                     [
                         "-threads",
@@ -462,6 +507,24 @@ class FFmpegProcessor:
 
         probe_in = await self.probe(input_path)
         _validate_stream_probe(probe_in, output_kind=request.output_kind, is_output=False)
+        if _is_ready_mp4_passthrough(
+            input_path,
+            probe_in,
+            output_kind=request.output_kind,
+            clip_range=request.clip_range,
+            max_file_size_bytes=request.max_file_size_bytes,
+        ):
+            return ProcessedOutput(
+                file_path=input_path,
+                output_kind=request.output_kind,
+                file_size_bytes=input_path.stat().st_size,
+                duration_seconds=probe_in.duration_seconds,
+                width=probe_in.width,
+                height=probe_in.height,
+                mime_type=mimetypes.guess_type(input_path.name)[0] or "video/mp4",
+                audio_codec=probe_in.audio_codec,
+                was_fast_remuxed=True,
+            )
         ext_map = {
             OutputKind.VIDEO_MP4: "mp4",
             OutputKind.AUDIO_MP3: "mp3",

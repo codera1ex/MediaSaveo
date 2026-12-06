@@ -233,7 +233,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
 
                     bytes_written = 0
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
                             bytes_written += len(chunk)
                             if bytes_written > request.max_file_size_bytes:
                                 raise MediaSaveoError(

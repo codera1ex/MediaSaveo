@@ -5,14 +5,13 @@ import contextlib
 from html import escape
 
 from aiogram import Bot, Dispatcher
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError, TelegramRetryAfter
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from redis.asyncio import Redis
 
 from bot.dispatcher import create_dispatcher
+from bot.services.bot_factory import build_bot_from_settings
 from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
@@ -279,10 +278,7 @@ async def run_bot() -> None:
         redis_client=redis_client,
     )
 
-    bot = Bot(
-        token=settings.bot_token.get_secret_value(),
-        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
-    )
+    bot = build_bot_from_settings(settings)
     dp = create_dispatcher(
         redis_client=redis_client,
         job_service=job_service,

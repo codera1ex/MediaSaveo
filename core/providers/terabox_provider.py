@@ -1621,7 +1621,7 @@ class TeraboxProvider(BaseProviderAdapter):
                     bytes_written = 0
                     first_chunk_checked = False
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
                             if not chunk:
                                 continue
                             if not first_chunk_checked:

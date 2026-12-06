@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     # Telegram Bot & Bot-Token MTProto (ADR-001: strictly bot-token auth)
     bot_token: SecretStr = Field(..., description="Telegram Bot API token from @BotFather")
     bot_mode: Literal["polling", "webhook"] = "polling"
+    telegram_api_base_url: str | None = None
     webhook_url: str | None = None
     webhook_secret: SecretStr | None = None
     webhook_host: str = "0.0.0.0"
@@ -100,7 +101,7 @@ class Settings(BaseSettings):
     ffmpeg_timeout_seconds: int = Field(default=600, ge=30)
     playwright_timeout_seconds: int = Field(default=45, ge=5)
     progress_edit_interval_seconds: float = Field(default=3.0, ge=1.0, le=30.0)
-    ytdlp_concurrent_fragments: int = Field(default=6, ge=1, le=16)
+    ytdlp_concurrent_fragments: int = Field(default=8, ge=1, le=16)
     ytdlp_http_chunk_size: int = Field(default=10_485_760, ge=0)
     ytdlp_external_downloader: str | None = "auto"
     bot_api_upload_timeout_seconds: int = Field(default=180, ge=15, le=900)
@@ -136,6 +137,7 @@ class Settings(BaseSettings):
     )
 
     @field_validator(
+        "telegram_api_base_url",
         "webhook_url",
         "webhook_secret",
         "telegram_api_id",

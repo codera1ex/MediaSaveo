@@ -681,7 +681,7 @@ class YtDlpAdapter(BaseProviderAdapter):
         allow_non_standard_ports: bool = False,
         discover_timeout_seconds: int = 45,
         download_timeout_seconds: int = 900,
-        concurrent_fragments: int = 6,
+        concurrent_fragments: int = 8,
         http_chunk_size: int = 10 * 1024 * 1024,
         external_downloader: str | None = "auto",
     ) -> None:
@@ -1255,7 +1255,7 @@ class YtDlpAdapter(BaseProviderAdapter):
                         )
                     written = 0
                     with dest_path.open("wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                        async for chunk in resp.aiter_bytes(chunk_size=1_048_576):
                             written += len(chunk)
                             if written > request.max_file_size_bytes:
                                 dest_path.unlink(missing_ok=True)
