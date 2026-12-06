@@ -15,7 +15,6 @@ from bot.services.bot_factory import build_bot_from_settings
 from bot.services.force_join import ForceJoinService
 from bot.services.orchestrator import OrchestratorJobService
 from bot.ui.messages import build_error_card
-from bot.ui.progress import ProgressStage, ThrottledProgressUpdater, format_wait_text
 from bot.ui.stickers import send_optional_sticker
 from core.config import Settings, get_settings
 from core.logging import configure_logging, get_logger
@@ -44,15 +43,9 @@ async def _progress_listener(
     min_interval_seconds: float,
     success_sticker_id: str | None = None,
 ) -> None:
-    """Subscribe to worker ProgressEvents and update concise throttled status cards."""
+    """Subscribe to worker ProgressEvents for completion/error updates, keeping wait card clean."""
+    _ = min_interval_seconds
     logger = get_logger("bot.progress_listener")
-    updaters: dict[str, ThrottledProgressUpdater] = {}
-    stage_map = {
-        "Discovering": ProgressStage.DISCOVERING,
-        "Downloading": ProgressStage.DOWNLOADING,
-        "Remuxing": ProgressStage.REMUXING,
-        "Uploading": ProgressStage.UPLOADING,
-    }
     while True:
         pubsub = redis_client.pubsub()
         try:
@@ -61,67 +54,48 @@ async def _progress_listener(
                 if message.get("type") != "message":
                     continue
                 event = ProgressEvent.model_validate_json(str(message["data"]))
-                if event.completed:
-                    updaters.pop(event.job_id, None)
-                    if event.stage == "Completed":
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.delete_message(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                            )
-                        await send_optional_sticker(
-                            bot,
-                            chat_id=event.chat_id,
-                            sticker_id=success_sticker_id,
-                        )
-                    elif event.stage == "Superseded" and event.detail:
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.edit_message_text(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                                text=(
-                                    "🔄 <b>Replaced by Newer Link</b>\n\n"
-                                    f"<blockquote>{escape(event.detail)}</blockquote>"
-                                ),
-                            )
-                    elif event.stage in {"Failed", "Cancelled"} and event.detail:
-                        with contextlib.suppress(
-                            TelegramBadRequest,
-                            TelegramNetworkError,
-                            TelegramRetryAfter,
-                        ):
-                            await bot.edit_message_text(
-                                chat_id=event.chat_id,
-                                message_id=event.message_id,
-                                text=build_error_card(event.detail),
-                            )
+                if not event.completed:
                     continue
-
-                updater = updaters.get(event.job_id)
-                if updater is None:
-                    updater = ThrottledProgressUpdater(
+                if event.stage == "Completed":
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.delete_message(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                        )
+                    await send_optional_sticker(
                         bot,
                         chat_id=event.chat_id,
-                        message_id=event.message_id,
-                        min_interval_seconds=max(15.0, min_interval_seconds),
-                        wait_on_retry_after=False,
+                        sticker_id=success_sticker_id,
                     )
-                    updaters[event.job_id] = updater
-
-                mapped_stage = stage_map.get(event.stage, ProgressStage.DOWNLOADING)
-                await updater.update_rendered(
-                    stage=mapped_stage,
-                    text=format_wait_text(stage=mapped_stage.value, percent=event.percent),
-                    reply_markup=None,
-                )
+                elif event.stage == "Superseded" and event.detail:
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.edit_message_text(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                            text=(
+                                "🔄 <b>Replaced by Newer Link</b>\n\n"
+                                f"<blockquote>{escape(event.detail)}</blockquote>"
+                            ),
+                        )
+                elif event.stage in {"Failed", "Cancelled"} and event.detail:
+                    with contextlib.suppress(
+                        TelegramBadRequest,
+                        TelegramNetworkError,
+                        TelegramRetryAfter,
+                    ):
+                        await bot.edit_message_text(
+                            chat_id=event.chat_id,
+                            message_id=event.message_id,
+                            text=build_error_card(event.detail),
+                        )
         except asyncio.CancelledError:
             raise
         except Exception:

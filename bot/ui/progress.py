@@ -28,18 +28,9 @@ def format_wait_text(
     stage: str | None = None,
     percent: float | None = None,
 ) -> str:
-    """Return the calm, minimal active-processing wait message (with optional stage/pct)."""
-    if not stage and percent is None:
-        return PLEASE_WAIT_TEXT
-    parts: list[str] = []
-    if stage:
-        parts.append(escape(stage))
-    if percent is not None:
-        clamped = max(0.0, min(100.0, float(percent)))
-        parts.append(f"{clamped:.0f}%")
-    if not parts:
-        return PLEASE_WAIT_TEXT
-    return f"{PLEASE_WAIT_TEXT}\n<blockquote>{' · '.join(parts)}</blockquote>"
+    """Return the calm, minimal active-processing wait message without stage or percent."""
+    _ = (stage, percent)
+    return PLEASE_WAIT_TEXT
 
 
 def render_progress_bar(percent: float | None, width: int = 10) -> str:

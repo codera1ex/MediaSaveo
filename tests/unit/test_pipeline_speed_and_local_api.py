@@ -244,9 +244,72 @@ def test_format_wait_text_preserves_clean_style_with_optional_progress() -> None
     from bot.ui.progress import PLEASE_WAIT_TEXT, format_wait_text
 
     assert format_wait_text() == PLEASE_WAIT_TEXT
-    assert format_wait_text(stage="Uploading", percent=45.0) == (
-        f"{PLEASE_WAIT_TEXT}\n<blockquote>Uploading · 45%</blockquote>"
-    )
+    assert format_wait_text(stage="Downloading", percent=45.0) == PLEASE_WAIT_TEXT
+    assert format_wait_text(stage="Uploading", percent=80.0) == PLEASE_WAIT_TEXT
+
+
+@pytest.mark.asyncio
+async def test_progress_listener_keeps_please_wait_untouched_during_active_progress() -> None:
+    import asyncio
+    from contextlib import suppress
+    from unittest.mock import MagicMock
+
+    from bot.main import _progress_listener
+    from core.queue.job_queue import ProgressEvent
+
+    events = [
+        ProgressEvent(
+            job_id="j1",
+            chat_id=10,
+            message_id=20,
+            stage="Downloading",
+            percent=25.0,
+            completed=False,
+        ),
+        ProgressEvent(
+            job_id="j1",
+            chat_id=10,
+            message_id=20,
+            stage="Uploading",
+            percent=75.0,
+            completed=False,
+        ),
+        ProgressEvent(
+            job_id="j1",
+            chat_id=10,
+            message_id=20,
+            stage="Completed",
+            percent=100.0,
+            completed=True,
+        ),
+    ]
+
+    class _FakePubSub:
+        async def subscribe(self, _channel: str) -> None:
+            return None
+
+        async def listen(self):  # type: ignore[no-untyped-def]
+            for ev in events:
+                yield {"type": "message", "data": ev.model_dump_json()}
+            raise asyncio.CancelledError
+
+        async def unsubscribe(self, _channel: str) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    redis_client = MagicMock()
+    redis_client.pubsub.return_value = _FakePubSub()
+    bot = MagicMock()
+    bot.edit_message_text = AsyncMock()
+    bot.delete_message = AsyncMock()
+
+    with suppress(asyncio.CancelledError):
+        await _progress_listener(bot=bot, redis_client=redis_client, min_interval_seconds=3.0)
+
+    bot.edit_message_text.assert_not_awaited()
+    bot.delete_message.assert_awaited_once_with(chat_id=10, message_id=20)
 
 
 @pytest.mark.asyncio
