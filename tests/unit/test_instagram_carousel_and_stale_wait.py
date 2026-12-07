@@ -335,3 +335,62 @@ def test_instagram_embed_scopes_to_single_post_and_ignores_other_account_posts()
     )
 
 
+def test_instagram_embed_escaped_js_string_extracts_all_carousel_slides() -> None:
+    """Escaped JS string JSON (like real /embed/captioned/ scripts) extracts all slides."""
+    sidecar_json = json.dumps(
+        {
+            "edge_sidecar_to_children": {
+                "edges": [
+                    {
+                        "node": {
+                            "display_url": f"https://scontent.cdninstagram.com/esc_{i}.jpg"
+                        }
+                    }
+                    for i in range(1, 6)
+                ]
+            },
+            "edge_owner_to_timeline_media": {
+                "edges": [
+                    {"node": {"display_url": "https://scontent.cdninstagram.com/other_99.jpg"}}
+                ]
+            },
+        }
+    )
+    escaped_js_literal = json.dumps(sidecar_json)
+    html = (
+        "<html><body>"
+        '<img class="EmbeddedMediaImage" '
+        'src="https://scontent.cdninstagram.com/esc_1.jpg" />'
+        f"<script>window.__additionalDataLoaded('p', JSON.parse({escaped_js_literal}));</script>"
+        "</body></html>"
+    )
+    extracted = extract_instagram_embed_media(
+        html,
+        base_url="https://www.instagram.com/p/Escaped5/embed/captioned/",
+    )
+    assert extracted is not None
+    assert extracted.image_urls == tuple(
+        f"https://scontent.cdninstagram.com/esc_{i}.jpg" for i in range(1, 6)
+    )
+
+
+def test_media_format_album_extra_urls_survive_json_db_roundtrip() -> None:
+    """MediaFormat.extra_urls and direct_url survive JSONB dump/validate round-trip."""
+    fmt = MediaFormat(
+        format_id="direct_album",
+        format_signature="album_5",
+        label="Photo Album (5 images)",
+        ext="jpg",
+        output_kind=OutputKind.ALBUM,
+        direct_url="https://scontent.cdninstagram.com/s1.jpg",
+        extra_urls=[f"https://scontent.cdninstagram.com/s{i}.jpg" for i in range(2, 6)],
+    )
+    dumped = fmt.model_dump(mode="json")
+    restored = MediaFormat.model_validate(dumped)
+    assert restored.output_kind == OutputKind.ALBUM
+    assert restored.direct_url == "https://scontent.cdninstagram.com/s1.jpg"
+    assert restored.extra_urls == [
+        f"https://scontent.cdninstagram.com/s{i}.jpg" for i in range(2, 6)
+    ]
+
+

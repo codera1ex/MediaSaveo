@@ -550,10 +550,15 @@ async def process_media_task(
                 )
                 await _emit("Downloading", title=item_title, percent=pct, detail=detail)
 
+            dl_source_url = (
+                selected_fmt.direct_url
+                if adapter.provider_id == "direct_media" and selected_fmt.direct_url
+                else item_source_url
+            )
             req = ProcessingRequest(
                 job_id=task.job_id,
                 provider_id=adapter.provider_id,
-                source_url=item_source_url,
+                source_url=dl_source_url,
                 selected_format=selected_fmt,
                 output_kind=selected_fmt.output_kind,
                 title=item_title,
@@ -746,6 +751,14 @@ async def process_media_task(
                         item_title = disc_item.title
                         caption = build_delivery_caption(item_title, classification)
                         dl_target_url = auto_img.direct_url or disc_item.source_url
+                        if selected_fmt.output_kind == OutputKind.ALBUM:
+                            logger.info(
+                                "album_discovery_selected",
+                                job_id=task.job_id,
+                                provider_id=fallback_adapter.provider_id,
+                                discovered_slides=1 + len(selected_fmt.extra_urls),
+                                format_signature=selected_fmt.format_signature,
+                            )
                         req = ProcessingRequest(
                             job_id=task.job_id,
                             provider_id=fallback_adapter.provider_id,
@@ -870,6 +883,15 @@ async def process_media_task(
                     await mark_res
             upload_ms = (time.perf_counter() - t_upload) * 1000.0
             delivered_msg_ids.extend(delivery_res.delivered_message_ids)
+            if processed.output_kind == OutputKind.ALBUM:
+                logger.info(
+                    "album_delivery_summary",
+                    job_id=task.job_id,
+                    provider_id=adapter.provider_id,
+                    processed_album_count=1 + len(processed.extra_file_paths),
+                    delivered_message_count=len(delivery_res.delivered_message_ids),
+                    via=delivery_res.via,
+                )
 
             # In legacy discovery-selected video jobs, deliver companion audio too.
             # In direct_mode, "🎵 Audio (MP3)" button below the video handles on-demand audio.

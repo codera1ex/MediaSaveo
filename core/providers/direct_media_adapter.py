@@ -15,6 +15,7 @@ from core.contracts.media import (
     ProcessingRequest,
 )
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
+from core.logging import get_logger
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.range_downloader import (
     RANGE_CHUNK_SIZE_BYTES,
@@ -53,6 +54,8 @@ _IMAGE_MIME_TO_EXT: dict[str, str] = {
     "image/png": ".png",
     "image/webp": ".webp",
 }
+
+logger = get_logger("providers.direct_media")
 
 
 def _extract_extension(url: str) -> str:
@@ -306,6 +309,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
                 urls.append(raw_url)
 
         downloaded_paths: list[Path] = []
+        failed_slides = 0
         last_exc: MediaSaveoError | None = None
         for idx, slide_url in enumerate(urls, start=1):
             slide_ext = _extract_extension(slide_url).lstrip(".") or ext or "jpg"
@@ -322,7 +326,16 @@ class DirectMediaAdapter(BaseProviderAdapter):
             except MediaSaveoError as exc:
                 if exc.code == ErrorCode.UNSAFE_DESTINATION:
                     raise
+                failed_slides += 1
                 last_exc = exc
+
+        logger.info(
+            "direct_media_album_download",
+            job_id=request.job_id,
+            requested_slides=len(urls),
+            downloaded_slides=len(downloaded_paths),
+            failed_slides=failed_slides,
+        )
 
         if not downloaded_paths:
             if last_exc is not None:

@@ -438,6 +438,11 @@ def extract_instagram_embed_media(html_text: str, *, base_url: str) -> Extracted
         .replace("\\u0026", "&")
         .replace("\\u002F", "/")
     )
+    json_scan_html = (
+        normalized_html.replace('\\\\"', '"')
+        .replace('\\"', '"')
+        .replace("\\/", "/")
+    )
 
     video_url = meta_media.video_url
     if video_url is None:
@@ -464,23 +469,25 @@ def extract_instagram_embed_media(html_text: str, *, base_url: str) -> Extracted
 
     # 2. Scoped carousel JSON (edge_sidecar_to_children / carousel_media) for this post
     carousel_found = False
-    for key in ("edge_sidecar_to_children", "carousel_media"):
-        carousel_obj = _extract_json_object_after_key(normalized_html, key)
-        if carousel_obj is not None:
-            for slide_url in _collect_ig_carousel_urls(carousel_obj):
-                _add_image(slide_url)
-                carousel_found = True
+    for scan_text in (normalized_html, json_scan_html):
+        for key in ("edge_sidecar_to_children", "carousel_media"):
+            carousel_obj = _extract_json_object_after_key(scan_text, key)
+            if carousel_obj is not None:
+                for slide_url in _collect_ig_carousel_urls(carousel_obj):
+                    _add_image(slide_url)
+                    carousel_found = True
 
     # 3. Inline JSON display_url / display_src (only when no scoped carousel JSON was found,
     #    and stripped of other-account timeline/related sections)
     if not carousel_found:
-        scoped_html = re.split(
-            r'"(?:edge_owner_to_timeline_media|edge_related_profiles|related_media|more_posts)"\s*:',
-            normalized_html,
-            maxsplit=1,
-        )[0]
-        for match in _IG_DISPLAY_JSON_RE.findall(scoped_html):
-            _add_image(match)
+        for scan_text in (normalized_html, json_scan_html):
+            scoped_html = re.split(
+                r'"(?:edge_owner_to_timeline_media|edge_related_profiles|related_media|more_posts)"\s*:',
+                scan_text,
+                maxsplit=1,
+            )[0]
+            for match in _IG_DISPLAY_JSON_RE.findall(scoped_html):
+                _add_image(match)
 
     # 4. Remaining Instagram CDN <img> tags fallback (only if still empty, avoiding unrelated grids)
     if not image_urls:
