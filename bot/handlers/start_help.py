@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import inspect
+import re
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ from database.repositories.user_repo import STARS_PER_REFERRAL, UserRepository
 router = Router(name="start_help")
 
 _WELCOME_BANNER_PATH = DEFAULT_WELCOME_BANNER_PATH
+_YOUTUBE_AUDIO_DEEP_LINK_RE = re.compile(r"^aud_([A-Za-z0-9_-]{11})$")
 _GROUP_CHAT_TYPES = frozenset({"group", "supergroup"})
 _CACHED_BOT_USERNAME: str | None = None
 _LAST_START_MSG_IDS: dict[int, int] = {}
@@ -309,6 +311,22 @@ async def handle_start(
                     username=message.from_user.username,
                 )
 
+    if start_payload and not is_group:
+        aud_match = _YOUTUBE_AUDIO_DEEP_LINK_RE.match(start_payload)
+        if aud_match is not None:
+            yt_url = f"https://www.youtube.com/watch?v={aud_match.group(1)}"
+            await _process_url_intake(
+                message,
+                raw_text=yt_url,
+                prefer_audio=True,
+                job_service=job_service,
+                callback_store=callback_store,
+                redis_client=redis_client,
+                bot_started_at=bot_started_at,
+                settings=settings,
+            )
+            return
+
     if start_payload and start_payload.startswith("dl_") and not is_group:
         inline_url = await consume_inline_url_token(start_payload[3:], redis_client)
         if inline_url:
@@ -331,6 +349,7 @@ async def handle_start(
         and not is_group
         and start_payload not in {"join", "extract"}
         and not start_payload.startswith("dl_")
+        and _YOUTUBE_AUDIO_DEEP_LINK_RE.match(start_payload) is None
     ):
         verify_now = True
         if force_join_service is not None and force_join_service.is_enabled:

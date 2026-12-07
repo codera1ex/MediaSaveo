@@ -2,6 +2,7 @@
 
 import contextlib
 import inspect
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -53,7 +54,12 @@ async def _record_pending_referral_from_start(
     if len(parts) < 2:
         return
     payload = parts[1].strip()
-    if not payload or payload.startswith("dl_") or payload in {"join", "extract"}:
+    if (
+        not payload
+        or payload.startswith("dl_")
+        or payload in {"join", "extract"}
+        or re.match(r"^aud_([A-Za-z0-9_-]{11})$", payload) is not None
+    ):
         return
     with contextlib.suppress(Exception):
         upsert_fn = getattr(user_repo, "upsert_user", None)
