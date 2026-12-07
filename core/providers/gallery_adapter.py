@@ -21,6 +21,7 @@ from core.processing.ffmpeg_processor import default_subprocess_runner
 from core.providers.base import BaseProviderAdapter, ProgressCallback
 from core.providers.webpage_fallback import (
     DEFAULT_BROWSER_USER_AGENT,
+    _instagram_asset_dedup_key,
     discover_webpage_fallback,
     expand_short_url_with_cache,
     is_instagram_url,
@@ -212,9 +213,12 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 # gallery-dl --dump-json emits tuples [type_code, url_or_meta, ...]
                 if isinstance(entry, list) and len(entry) >= 2 and entry[0] == 3:
                     media_url = str(entry[1])
-                    if media_url.startswith(("http://", "https://")) and media_url not in seen_urls:
-                        seen_urls.add(media_url)
-                        image_urls.append(media_url)
+                    if media_url.startswith(("http://", "https://")):
+                        dedup_key = _instagram_asset_dedup_key(media_url)
+                        if media_url not in seen_urls and dedup_key not in seen_urls:
+                            seen_urls.add(media_url)
+                            seen_urls.add(dedup_key)
+                            image_urls.append(media_url)
                     if len(entry) >= 3 and isinstance(entry[2], dict):
                         meta_title = entry[2].get("title") or entry[2].get("description")
                         if isinstance(meta_title, str) and meta_title.strip():

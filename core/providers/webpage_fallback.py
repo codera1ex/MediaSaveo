@@ -382,6 +382,20 @@ def _extract_json_object_after_key(text: str, key: str) -> Any | None:
     return None
 
 
+def _instagram_asset_dedup_key(url: str) -> str:
+    """Return a canonical key for an Instagram/CDN image URL ignoring volatile query/host."""
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path or ""
+    filename = path.rsplit("/", 1)[-1].lower()
+    if ("cdninstagram.com" in host or "fbcdn.net" in host) and filename:
+        stem = filename.rsplit(".", 1)[0]
+        if "_n." in filename or len(stem) >= 16:
+            return f"ig_asset:{filename}"
+        return f"ig_path:{path.lower()}"
+    return f"{host}{path}"
+
+
 def _extract_slide_url_from_ig_node(node: dict[str, Any]) -> str | None:
     display = node.get("display_url") or node.get("display_src")
     if isinstance(display, str):
@@ -453,21 +467,21 @@ def extract_instagram_embed_media(html_text: str, *, base_url: str) -> Extracted
                 break
 
     image_urls: list[str] = []
-    seen: set[str] = set()
+    seen_keys: set[str] = set()
 
     def _add_image(raw_url: str, *, alt: str = "") -> None:
         candidate = _unescape_ig_json_url(raw_url, base_url=base_url)
-        if candidate in seen or not _is_instagram_media_asset(candidate, alt=alt):
+        if not _is_instagram_media_asset(candidate, alt=alt):
             return
-        seen.add(candidate)
+        dedup_key = _instagram_asset_dedup_key(candidate)
+        if candidate in seen_keys or dedup_key in seen_keys:
+            return
+        seen_keys.add(candidate)
+        seen_keys.add(dedup_key)
         image_urls.append(candidate)
 
-    # 1. EmbeddedMediaImage tags in /embed/captioned/ and /embed/ (scoped to this post)
-    for src, cls, alt in parser.img_tags:
-        if "EmbeddedMediaImage" in cls or "embeddedmediaimage" in cls.lower():
-            _add_image(src, alt=alt)
-
-    # 2. Scoped carousel JSON (edge_sidecar_to_children / carousel_media) for this post
+    # 1. Scoped carousel JSON (edge_sidecar_to_children / carousel_media) is the
+    #    authoritative ordered source for all slides (1..N) in full resolution.
     carousel_found = False
     for scan_text in (normalized_html, json_scan_html):
         for key in ("edge_sidecar_to_children", "carousel_media"):
@@ -476,6 +490,11 @@ def extract_instagram_embed_media(html_text: str, *, base_url: str) -> Extracted
                 for slide_url in _collect_ig_carousel_urls(carousel_obj):
                     _add_image(slide_url)
                     carousel_found = True
+
+    # 2. EmbeddedMediaImage tags in /embed/captioned/ and /embed/ (scoped to this post)
+    for src, cls, alt in parser.img_tags:
+        if "EmbeddedMediaImage" in cls or "embeddedmediaimage" in cls.lower():
+            _add_image(src, alt=alt)
 
     # 3. Inline JSON display_url / display_src (only when no scoped carousel JSON was found,
     #    and stripped of other-account timeline/related sections)

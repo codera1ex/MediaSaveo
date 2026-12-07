@@ -31,10 +31,17 @@ from core.queue.job_queue import DiscoveryTask, ProgressEvent
 from workers.discovery_worker import process_discovery_task
 
 
-def _minimal_png_bytes() -> bytes:
+def _minimal_png_bytes(marker: bytes = b"") -> bytes:
     # Minimal valid PNG header + IHDR chunk (1x1) for magic & dimension inspection
     ihdr_data = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + ihdr_data
+        + b"\x00\x00\x00\x00"
+        + marker
+    )
 
 
 @pytest.mark.asyncio
@@ -90,7 +97,6 @@ async def test_instagram_10_photo_carousel_downloads_and_delivers_all_10(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("core.providers.gallery_adapter.validate_url", AsyncMock())
-    png = _minimal_png_bytes()
     ws_dl = tmp_path / "dl"
     ws_dl.mkdir()
 
@@ -102,7 +108,7 @@ async def test_instagram_10_photo_carousel_downloads_and_delivers_all_10(
             ]
             return 0, json.dumps(payload).encode(), b""
         for i in range(10):
-            (ws_dl / f"img_{i:02d}.png").write_bytes(png)
+            (ws_dl / f"img_{i:02d}.png").write_bytes(_minimal_png_bytes(f"s{i}".encode()))
         (ws_dl / "metadata.json").write_text("{}", encoding="utf-8")
         return 0, b"", b""
 
@@ -220,22 +226,27 @@ async def test_webpage_fallback_multi_photo_carousel_downloads_and_delivers_all(
     monkeypatch.setattr("core.providers.direct_media_adapter.validate_url", fake_validate)
     monkeypatch.setattr("core.providers.direct_media_adapter.verify_pinned_ip", AsyncMock())
 
-    png = _minimal_png_bytes()
     img_tags = "".join(
         f'<img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/slide_{i}.png" />'
         for i in range(slide_count)
     )
     embed_html = f"<html><body>{img_tags}</body></html>"
 
+    slide_bytes = {
+        f"https://scontent.cdninstagram.com/slide_{i}.png": _minimal_png_bytes(f"p{i}".encode())
+        for i in range(slide_count)
+    }
+
     def handler(request: httpx.Request) -> httpx.Response:
         url_str = str(request.url)
         if "/embed/captioned/" in url_str:
             return httpx.Response(200, text=embed_html, headers={"content-type": "text/html"})
-        if url_str.startswith("https://scontent.cdninstagram.com/slide_"):
+        if url_str in slide_bytes:
+            body = slide_bytes[url_str]
             return httpx.Response(
                 200,
-                content=png,
-                headers={"content-type": "image/png", "content-length": str(len(png))},
+                content=body,
+                headers={"content-type": "image/png", "content-length": str(len(body))},
             )
         return httpx.Response(404, text="not found")
 
@@ -392,5 +403,82 @@ def test_media_format_album_extra_urls_survive_json_db_roundtrip() -> None:
     assert restored.extra_urls == [
         f"https://scontent.cdninstagram.com/s{i}.jpg" for i in range(2, 6)
     ]
+
+
+@pytest.mark.asyncio
+async def test_carousel_deduplicates_first_image_across_cdn_variants_and_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Slide #1 appearing in EmbeddedMediaImage and sidecar JSON with different query/CDN
+    is delivered strictly ONCE, and byte-identical duplicates in workspace are dropped."""
+    async def fake_validate(url: str, **_kwargs: object) -> object:
+        return SimpleNamespace(url=url, scheme="https", hostname="www.instagram.com", port=443)
+
+    monkeypatch.setattr("core.providers.webpage_fallback.validate_url", fake_validate)
+    monkeypatch.setattr("core.providers.webpage_fallback.verify_pinned_ip", AsyncMock())
+    monkeypatch.setattr("core.providers.direct_media_adapter.validate_url", fake_validate)
+    monkeypatch.setattr("core.providers.direct_media_adapter.verify_pinned_ip", AsyncMock())
+
+    sidecar_urls = [
+        "https://scontent-bom2-1.cdninstagram.com/v/t51.29350-15/11111_22222_33333_n.jpg?stp=dst-jpg_e35_tt6",
+        "https://scontent-bom2-1.cdninstagram.com/v/t51.29350-15/44444_55555_66666_n.jpg?stp=dst-jpg_e35_tt6",
+        "https://scontent-bom2-1.cdninstagram.com/v/t51.29350-15/77777_88888_99999_n.jpg?stp=dst-jpg_e35_tt6",
+    ]
+    embed_slide1_variant = (
+        "https://scontent-del1-2.cdninstagram.com/v/t51.29350-15/s1080x1080/"
+        "11111_22222_33333_n.jpg?stp=dst-jpg_s1080x1080"
+    )
+    payload = {
+        "edge_sidecar_to_children": {
+            "edges": [{"node": {"display_url": u}} for u in sidecar_urls]
+        }
+    }
+    html = (
+        "<html><body>"
+        f'<img class="EmbeddedMediaImage" src="{embed_slide1_variant}" />'
+        f"<script>window.__DATA__ = {json.dumps(payload)};</script>"
+        "</body></html>"
+    )
+    extracted = extract_instagram_embed_media(
+        html,
+        base_url="https://www.instagram.com/p/DedupFirst/embed/captioned/",
+    )
+    assert extracted is not None
+    assert len(extracted.image_urls) == 3
+    assert extracted.image_urls == tuple(sidecar_urls)
+
+    # Also verify FFmpegProcessor drops a byte-identical duplicate of slide #1
+    async with JobWorkspace(tmp_path, "ws_dedup") as ws:
+        s1_bytes = _minimal_png_bytes(b"slide1")
+        s2_bytes = _minimal_png_bytes(b"slide2")
+        s3_bytes = _minimal_png_bytes(b"slide3")
+        f1 = ws.path / "direct_media_001.png"
+        f1_dup = ws.path / "direct_media_001_copy.png"
+        f2 = ws.path / "direct_media_002.png"
+        f3 = ws.path / "direct_media_003.png"
+        f1.write_bytes(s1_bytes)
+        f1_dup.write_bytes(s1_bytes)
+        f2.write_bytes(s2_bytes)
+        f3.write_bytes(s3_bytes)
+
+        req = ProcessingRequest(
+            job_id=str(uuid4()),
+            provider_id="direct_media",
+            source_url=sidecar_urls[0],
+            selected_format=MediaFormat(
+                format_id="direct_album",
+                format_signature="album_3",
+                label="Photo Album (3 images)",
+                ext="png",
+                output_kind=OutputKind.ALBUM,
+            ),
+            output_kind=OutputKind.ALBUM,
+            title="Dedup Test",
+        )
+        processed = await FFmpegProcessor().process(req, f1, ws)
+        all_paths = [processed.file_path, *processed.extra_file_paths]
+        assert len(all_paths) == 3
+        assert len({p.read_bytes() for p in all_paths}) == 3
 
 

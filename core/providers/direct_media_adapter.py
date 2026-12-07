@@ -22,7 +22,11 @@ from core.providers.range_downloader import (
     RANGE_MIN_SIZE_BYTES,
     download_ranges_to_file,
 )
-from core.providers.webpage_fallback import build_request_headers, get_shared_http_client
+from core.providers.webpage_fallback import (
+    _instagram_asset_dedup_key,
+    build_request_headers,
+    get_shared_http_client,
+)
 from core.security.ssrf import (
     SSRFError,
     ValidatedTarget,
@@ -304,8 +308,12 @@ class DirectMediaAdapter(BaseProviderAdapter):
         urls: list[str] = []
         seen: set[str] = set()
         for raw_url in [request.source_url, *extra_urls]:
-            if raw_url and raw_url not in seen:
+            if not raw_url:
+                continue
+            dedup_key = _instagram_asset_dedup_key(raw_url)
+            if raw_url not in seen and dedup_key not in seen:
                 seen.add(raw_url)
+                seen.add(dedup_key)
                 urls.append(raw_url)
 
         downloaded_paths: list[Path] = []

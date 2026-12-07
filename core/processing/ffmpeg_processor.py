@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import mimetypes
 import re
@@ -691,6 +692,10 @@ class FFmpegProcessor:
         extra_paths: list[Path] = []
         if request.output_kind == OutputKind.ALBUM:
             out_resolved = output_path.resolve()
+            seen_hashes: set[str] = {
+                hashlib.sha256(output_path.read_bytes()).hexdigest(),
+                hashlib.sha256(input_path.read_bytes()).hexdigest(),
+            }
             skip_exts = {".part", ".tmp", ".json", ".txt", ".log", ".ytdl"}
             raw_extras = sorted(
                 (
@@ -710,6 +715,10 @@ class FFmpegProcessor:
                 ep_size = ep.stat().st_size
                 if ep_magic is None or ep_size == 0:
                     continue
+                ep_hash = hashlib.sha256(ep.read_bytes()).hexdigest()
+                if ep_hash in seen_hashes:
+                    continue
+                seen_hashes.add(ep_hash)
                 ep_w, ep_h = _inspect_image_dimensions(ep)
                 ep_oversized = bool(
                     ep_w
