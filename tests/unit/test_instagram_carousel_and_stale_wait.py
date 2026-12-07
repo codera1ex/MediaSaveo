@@ -7,15 +7,23 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from bot.main import _apply_terminal_progress_event
 from bot.services.delivery_transport import AiogramDeliveryTransport
-from core.contracts.media import MediaFormat, OutputKind, ProcessingRequest
+from core.contracts.media import (
+    DiscoveryCountKind,
+    MediaFormat,
+    OutputKind,
+    ProcessingRequest,
+)
 from core.errors.taxonomy import ErrorCode, MediaSaveoError
 from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace
+from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
+from core.providers.webpage_fallback import discover_webpage_fallback
 from core.queue.job_queue import DiscoveryTask, ProgressEvent
 from workers.discovery_worker import process_discovery_task
 
@@ -191,3 +199,97 @@ async def test_ineligible_discovery_emits_terminal_failed_and_clears_wait_card()
     bot.edit_message_text.assert_awaited_once()
     assert "Unable to Process" in bot.edit_message_text.call_args.kwargs["text"]
     _ = MediaFormat
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slide_count", [5, 10, 12])
+async def test_webpage_fallback_multi_photo_carousel_downloads_and_delivers_all(
+    slide_count: int,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify 5-, 10-, and 12-photo carousels deliver all slides via webpage fallback."""
+    async def fake_validate(url: str, **_kwargs: object) -> object:
+        return SimpleNamespace(url=url, scheme="https", hostname="www.instagram.com", port=443)
+
+    monkeypatch.setattr("core.providers.webpage_fallback.validate_url", fake_validate)
+    monkeypatch.setattr("core.providers.webpage_fallback.verify_pinned_ip", AsyncMock())
+    monkeypatch.setattr("core.providers.direct_media_adapter.validate_url", fake_validate)
+    monkeypatch.setattr("core.providers.direct_media_adapter.verify_pinned_ip", AsyncMock())
+
+    png = _minimal_png_bytes()
+    img_tags = "".join(
+        f'<img class="EmbeddedMediaImage" src="https://scontent.cdninstagram.com/slide_{i}.png" />'
+        for i in range(slide_count)
+    )
+    embed_html = f"<html><body>{img_tags}</body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "/embed/captioned/" in url_str:
+            return httpx.Response(200, text=embed_html, headers={"content-type": "text/html"})
+        if url_str.startswith("https://scontent.cdninstagram.com/slide_"):
+            return httpx.Response(
+                200,
+                content=png,
+                headers={"content-type": "image/png", "content-length": str(len(png))},
+            )
+        return httpx.Response(404, text="not found")
+
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport) as client:
+        disc = await discover_webpage_fallback(
+            f"https://www.instagram.com/p/Multi{slide_count}/",
+            http_client=client,
+        )
+        assert disc is not None
+        assert disc.count_kind == DiscoveryCountKind.SINGLE
+        assert len(disc.items) == 1
+        fmt = disc.items[0].formats[0]
+        assert fmt.output_kind == OutputKind.ALBUM
+        assert fmt.format_signature == f"album_{slide_count}"
+        assert fmt.direct_url is not None
+        assert len(fmt.extra_urls) == slide_count - 1
+
+        dl_adapter = DirectMediaAdapter(http_client=client)
+        async with JobWorkspace(tmp_path, f"ws_multi_{slide_count}") as ws:
+            req = ProcessingRequest(
+                job_id=str(uuid4()),
+                provider_id="direct_media",
+                source_url=fmt.direct_url,
+                selected_format=fmt,
+                output_kind=OutputKind.ALBUM,
+                title=disc.items[0].title,
+            )
+            first = await dl_adapter.download(req, ws.path)
+            assert first.exists()
+
+            processed = await FFmpegProcessor().process(req, first, ws)
+            assert processed.output_kind == OutputKind.ALBUM
+            all_paths = [processed.file_path, *processed.extra_file_paths]
+            assert len(all_paths) == slide_count
+            assert len({p.resolve() for p in all_paths}) == slide_count
+
+            bot = MagicMock()
+            bot.send_media_group = AsyncMock(
+                side_effect=lambda **kw: [
+                    SimpleNamespace(message_id=900 + i) for i in range(len(kw["media"]))
+                ]
+            )
+            bot.send_photo = AsyncMock(
+                return_value=SimpleNamespace(
+                    message_id=999,
+                    photo=[SimpleNamespace(file_id="fp", file_unique_id="up")],
+                )
+            )
+            delivery = AiogramDeliveryTransport(bot)
+            await delivery.send_output_bot_api(chat_id=10, output=processed, caption="Carousel")
+
+            delivered_counts = [
+                len(call.kwargs["media"]) for call in bot.send_media_group.call_args_list
+            ]
+            if slide_count <= 10:
+                assert delivered_counts == [slide_count]
+            else:
+                assert delivered_counts == [10, slide_count - 10]
+

@@ -183,26 +183,25 @@ class DirectMediaAdapter(BaseProviderAdapter):
             extract_ms=extract_ms,
         )
 
-    async def download(
+    async def _download_single_url(
         self,
-        request: ProcessingRequest,
-        workspace_dir: Path,
+        client: httpx.AsyncClient,
+        url: str,
+        dest_path: Path,
         *,
+        max_file_size_bytes: int,
         progress_cb: ProgressCallback | None = None,
     ) -> Path:
         try:
             target = await validate_url(
-                request.source_url,
+                url,
                 allow_non_standard_ports=self._allow_non_standard_ports,
             )
             await verify_pinned_ip(target)
         except SSRFError as exc:
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
 
-        ext = request.selected_format.ext or "mp4"
-        dest_path = workspace_dir / f"direct_media.{ext}"
-
-        async def _stream_to_file(client: httpx.AsyncClient) -> None:
+        async def _stream_to_file() -> None:
             nonlocal target
             current_url = target.url
             for hop in range(1, self._max_redirect_hops + 2):
@@ -231,7 +230,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
                         )
                     total_raw = resp.headers.get("content-length")
                     total_bytes = int(total_raw) if total_raw else None
-                    if total_bytes is not None and total_bytes > request.max_file_size_bytes:
+                    if total_bytes is not None and total_bytes > max_file_size_bytes:
                         raise MediaSaveoError(
                             ErrorCode.FILE_TOO_LARGE, "Remote media exceeds max size."
                         )
@@ -256,7 +255,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
                     with dest_path.open("wb") as handle:
                         async for chunk in resp.aiter_bytes(chunk_size=RANGE_CHUNK_SIZE_BYTES):
                             bytes_written += len(chunk)
-                            if bytes_written > request.max_file_size_bytes:
+                            if bytes_written > max_file_size_bytes:
                                 raise MediaSaveoError(
                                     ErrorCode.FILE_TOO_LARGE,
                                     "Streamed media exceeded maximum file size.",
@@ -269,8 +268,7 @@ class DirectMediaAdapter(BaseProviderAdapter):
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, "Exceeded maximum redirect hops.")
 
         try:
-            client = self._http_client or get_shared_http_client()
-            await _stream_to_file(client)
+            await _stream_to_file()
         except SSRFError as exc:
             raise MediaSaveoError(ErrorCode.UNSAFE_DESTINATION, str(exc)) from exc
         except httpx.HTTPError as exc:
@@ -280,3 +278,55 @@ class DirectMediaAdapter(BaseProviderAdapter):
             raise MediaSaveoError(ErrorCode.PROCESSING_FAILED, "Downloaded file is empty.")
 
         return dest_path
+
+    async def download(
+        self,
+        request: ProcessingRequest,
+        workspace_dir: Path,
+        *,
+        progress_cb: ProgressCallback | None = None,
+    ) -> Path:
+        client = self._http_client or get_shared_http_client()
+        ext = request.selected_format.ext or "mp4"
+        extra_urls = [u for u in request.selected_format.extra_urls if u]
+        if not extra_urls:
+            return await self._download_single_url(
+                client,
+                request.source_url,
+                workspace_dir / f"direct_media.{ext}",
+                max_file_size_bytes=request.max_file_size_bytes,
+                progress_cb=progress_cb,
+            )
+
+        urls: list[str] = []
+        seen: set[str] = set()
+        for raw_url in [request.source_url, *extra_urls]:
+            if raw_url and raw_url not in seen:
+                seen.add(raw_url)
+                urls.append(raw_url)
+
+        downloaded_paths: list[Path] = []
+        last_exc: MediaSaveoError | None = None
+        for idx, slide_url in enumerate(urls, start=1):
+            slide_ext = _extract_extension(slide_url).lstrip(".") or ext or "jpg"
+            dest_path = workspace_dir / f"direct_media_{idx:03d}.{slide_ext}"
+            try:
+                path = await self._download_single_url(
+                    client,
+                    slide_url,
+                    dest_path,
+                    max_file_size_bytes=request.max_file_size_bytes,
+                    progress_cb=progress_cb if idx == 1 else None,
+                )
+                downloaded_paths.append(path)
+            except MediaSaveoError as exc:
+                if exc.code == ErrorCode.UNSAFE_DESTINATION:
+                    raise
+                last_exc = exc
+
+        if not downloaded_paths:
+            if last_exc is not None:
+                raise last_exc
+            raise MediaSaveoError(ErrorCode.NO_MEDIA_FOUND, "No images were downloaded.")
+
+        return downloaded_paths[0]

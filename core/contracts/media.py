@@ -46,6 +46,7 @@ class MediaFormat(BaseModel):
     is_audio_only: bool = False
     needs_merge: bool = False
     direct_url: str | None = Field(default=None, repr=False)
+    extra_urls: list[str] = Field(default_factory=list, repr=False)
 
 
 class MediaItem(BaseModel):

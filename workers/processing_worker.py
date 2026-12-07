@@ -697,6 +697,77 @@ async def process_media_task(
                     )
                 )
                 if allow_direct_fallback:
+                    async def _run_fallback_discovery(fb_res: Any) -> bool:
+                        nonlocal adapter, selected_fmt, item_title, caption, req
+                        nonlocal raw_path, processed, download_ms, mux_ms
+                        if fb_res is None or not fb_res.items:
+                            return False
+                        disc_item = fb_res.items[0]
+                        auto_img = select_group_auto_format(
+                            disc_item.formats,
+                            prefer_audio=task.prefer_audio,
+                        )
+                        if auto_img is None:
+                            return False
+                        if (
+                            fb_res.provider_id == "direct_media"
+                            and len(fb_res.items) > 1
+                            and auto_img.output_kind == OutputKind.IMAGE
+                        ):
+                            slide_urls: list[str] = []
+                            for multi_item in fb_res.items:
+                                multi_fmt = select_group_auto_format(
+                                    multi_item.formats,
+                                    prefer_audio=task.prefer_audio,
+                                )
+                                slide_url = (
+                                    (multi_fmt.direct_url if multi_fmt else None)
+                                    or multi_item.source_url
+                                )
+                                if slide_url and slide_url not in slide_urls:
+                                    slide_urls.append(slide_url)
+                            if len(slide_urls) > 1:
+                                auto_img = auto_img.model_copy(
+                                    update={
+                                        "format_id": "direct_album",
+                                        "format_signature": f"album_{len(slide_urls)}",
+                                        "label": f"Photo Album ({len(slide_urls)} images)",
+                                        "output_kind": OutputKind.ALBUM,
+                                        "direct_url": slide_urls[0],
+                                        "extra_urls": slide_urls[1:],
+                                    }
+                                )
+                        fallback_adapter: Any = gallery_adapter or adapter
+                        if fb_res.provider_id == "direct_media":
+                            with contextlib.suppress(KeyError, Exception):
+                                fallback_adapter = registry.get_by_id("direct_media")
+                        adapter = fallback_adapter
+                        selected_fmt = auto_img
+                        item_title = disc_item.title
+                        caption = build_delivery_caption(item_title, classification)
+                        dl_target_url = auto_img.direct_url or disc_item.source_url
+                        req = ProcessingRequest(
+                            job_id=task.job_id,
+                            provider_id=fallback_adapter.provider_id,
+                            source_url=dl_target_url,
+                            selected_format=selected_fmt,
+                            output_kind=selected_fmt.output_kind,
+                            title=item_title,
+                            max_file_size_bytes=max_file_size_bytes,
+                        )
+                        try:
+                            (
+                                raw_path,
+                                processed,
+                                dl_ms_run,
+                                mux_ms_run,
+                            ) = await _download_and_mux(fallback_adapter, req, selected_fmt)
+                            download_ms += dl_ms_run
+                            mux_ms += mux_ms_run
+                            return True
+                        except MediaSaveoError:
+                            return False
+
                     disc_res = None
                     gallery_adapter = None
                     with contextlib.suppress(KeyError, Exception):
@@ -704,46 +775,18 @@ async def process_media_task(
                     if gallery_adapter is not None:
                         with contextlib.suppress(MediaSaveoError, Exception):
                             disc_res = await gallery_adapter.discover(item_source_url)
-                    if disc_res is None or not disc_res.items:
-                        with contextlib.suppress(MediaSaveoError, Exception):
-                            disc_res = await discover_webpage_fallback(item_source_url)
                     if disc_res is not None and disc_res.items:
-                        disc_item = disc_res.items[0]
-                        auto_img = select_group_auto_format(
-                            disc_item.formats,
-                            prefer_audio=task.prefer_audio,
-                        )
-                        if auto_img is not None:
-                            fallback_adapter: Any = gallery_adapter or adapter
-                            if disc_res.provider_id == "direct_media":
-                                with contextlib.suppress(KeyError, Exception):
-                                    fallback_adapter = registry.get_by_id("direct_media")
-                            adapter = fallback_adapter
-                            selected_fmt = auto_img
-                            item_title = disc_item.title
-                            caption = build_delivery_caption(item_title, classification)
-                            dl_target_url = auto_img.direct_url or disc_item.source_url
-                            req = ProcessingRequest(
-                                job_id=task.job_id,
-                                provider_id=fallback_adapter.provider_id,
-                                source_url=dl_target_url,
-                                selected_format=selected_fmt,
-                                output_kind=selected_fmt.output_kind,
-                                title=item_title,
-                                max_file_size_bytes=max_file_size_bytes,
-                            )
-                            try:
-                                (
-                                    raw_path,
-                                    processed,
-                                    dl_ms_run,
-                                    mux_ms_run,
-                                ) = await _download_and_mux(fallback_adapter, req, selected_fmt)
-                                download_ms += dl_ms_run
-                                mux_ms += mux_ms_run
-                                recovered = True
-                            except MediaSaveoError:
-                                recovered = False
+                        recovered = await _run_fallback_discovery(disc_res)
+                    if not recovered and (
+                        disc_res is None
+                        or not disc_res.items
+                        or disc_res.provider_id != "direct_media"
+                    ):
+                        web_res = None
+                        with contextlib.suppress(MediaSaveoError, Exception):
+                            web_res = await discover_webpage_fallback(item_source_url)
+                        if web_res is not None and web_res.items:
+                            recovered = await _run_fallback_discovery(web_res)
                 if not recovered:
                     raise
 

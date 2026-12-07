@@ -698,37 +698,35 @@ async def _build_discovery_from_extracted(
             thumbnail_url=single_url,
         )
 
-    items: list[MediaItem] = []
     total_slides = len(valid_images)
-    for idx, slide_url in enumerate(valid_images):
-        ext = _guess_image_ext(slide_url)
-        fmt = MediaFormat(
-            format_id="direct_image",
-            format_signature="image_best",
-            label=f"Photo ({ext.upper()})",
-            ext=ext,
-            output_kind=OutputKind.IMAGE,
-            is_audio_only=False,
-            needs_merge=False,
-        )
-        slide_title = f"{extracted.title[:480]} ({idx + 1}/{total_slides})"
-        items.append(
-            MediaItem(
-                item_index=idx,
-                title=slide_title,
-                source_url=slide_url,
-                webpage_url=normalized_url,
-                thumbnail_url=slide_url,
-                formats=[fmt],
-            )
-        )
+    primary_url = valid_images[0]
+    fmt = MediaFormat(
+        format_id="direct_album",
+        format_signature=f"album_{total_slides}",
+        label=f"Photo Album ({total_slides} images)",
+        ext=_guess_image_ext(primary_url),
+        output_kind=OutputKind.ALBUM,
+        is_audio_only=False,
+        needs_merge=False,
+        direct_url=primary_url,
+        extra_urls=valid_images[1:],
+    )
+    item = MediaItem(
+        item_index=0,
+        title=extracted.title,
+        source_url=normalized_url,
+        webpage_url=normalized_url,
+        thumbnail_url=primary_url,
+        formats=[fmt],
+    )
     return DiscoveryResult(
         provider_id="direct_media",
         normalized_url=normalized_url,
         url_hash=url_hash,
-        count_kind=DiscoveryCountKind.MULTIPLE,
-        items=items,
-        total_available_count=total_slides,
+        count_kind=DiscoveryCountKind.SINGLE,
+        items=[item],
+        total_available_count=len(raw_images),
+        was_truncated=len(raw_images) > 20,
     )
 
 
