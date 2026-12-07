@@ -298,7 +298,14 @@ class GalleryDlAdapter(BaseProviderAdapter):
         if returncode != 0:
             raise _classify_gallery_error(stderr.decode("utf-8", errors="replace"))
 
-        files = sorted(p for p in workspace_dir.rglob("*") if p.is_file())
+        media_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".webm"}
+        all_files = sorted(
+            p
+            for p in workspace_dir.rglob("*")
+            if p.is_file() and p.suffix.lower() not in {".part", ".tmp", ".json", ".txt"}
+        )
+        media_files = [p for p in all_files if p.suffix.lower() in media_exts]
+        files = media_files or all_files
         if not files:
             raise MediaSaveoError(ErrorCode.NO_MEDIA_FOUND, "No images were downloaded.")
         return files[0]

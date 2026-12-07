@@ -69,7 +69,8 @@ async def _apply_terminal_progress_event(
             chat_id=event.chat_id,
             sticker_id=success_sticker_id,
         )
-    elif event.stage == "Superseded" and event.detail:
+    elif event.stage == "Superseded":
+        sup_detail = event.detail or "Superseded by your newer link. Only the latest link runs."
         with contextlib.suppress(
             TelegramBadRequest,
             TelegramNetworkError,
@@ -80,10 +81,11 @@ async def _apply_terminal_progress_event(
                 message_id=event.message_id,
                 text=(
                     "🔄 <b>Replaced by Newer Link</b>\n\n"
-                    f"<blockquote>{escape(event.detail)}</blockquote>"
+                    f"<blockquote>{escape(sup_detail)}</blockquote>"
                 ),
             )
-    elif event.stage in {"Failed", "Cancelled"} and event.detail:
+    elif event.stage in {"Failed", "Cancelled"}:
+        fail_detail = event.detail or "This link could not be processed."
         with contextlib.suppress(
             TelegramBadRequest,
             TelegramNetworkError,
@@ -92,7 +94,7 @@ async def _apply_terminal_progress_event(
             await bot.edit_message_text(
                 chat_id=event.chat_id,
                 message_id=event.message_id,
-                text=build_error_card(event.detail),
+                text=build_error_card(fail_detail),
             )
 
 

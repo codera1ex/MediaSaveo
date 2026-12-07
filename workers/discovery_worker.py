@@ -8,7 +8,7 @@ from uuid import UUID
 
 from core.config import get_settings
 from core.contracts.media import DiscoveryCountKind, DiscoveryResult
-from core.errors.taxonomy import MediaSaveoError
+from core.errors.taxonomy import ErrorCode, MediaSaveoError, get_user_safe_message
 from core.logging import (
     bind_request_context,
     clear_request_context,
@@ -29,6 +29,7 @@ from core.queue.job_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     ClaimedDiscoveryTask,
     DiscoveryTask,
+    ProgressEvent,
     RedisJobQueue,
     is_request_stale,
 )
@@ -90,12 +91,34 @@ async def process_discovery_task(
     with contextlib.suppress(ValueError):
         url_hash = normalize_url(task.url).url_hash
 
+    async def _emit_failed(detail: str) -> None:
+        if task.status_message_id <= 0:
+            return
+        pub_fn = getattr(queue, "publish_progress", None)
+        if callable(pub_fn):
+            with contextlib.suppress(Exception):
+                res = pub_fn(
+                    ProgressEvent(
+                        job_id=task.job_id,
+                        chat_id=task.chat_id,
+                        message_id=task.status_message_id,
+                        stage="Failed",
+                        detail=detail,
+                        completed=True,
+                    )
+                )
+                if inspect.isawaitable(res):
+                    await res
+
     try:
         if is_request_stale(
             task.enqueued_at,
             started_at=worker_started_at,
             max_age_seconds=stale_max_age_seconds,
         ):
+            await _emit_failed(
+                "This request expired before discovery started. Please send it again."
+            )
             await _purge_discovery_records(
                 job_repo=job_repo,
                 queue=queue,
@@ -104,6 +127,7 @@ async def process_discovery_task(
             )
             return None
         if await queue.is_cancelled(task.job_id):
+            await _emit_failed("Cancelled.")
             await _purge_discovery_records(
                 job_repo=job_repo,
                 queue=queue,
@@ -170,6 +194,7 @@ async def process_discovery_task(
         )
 
         if result.count_kind == DiscoveryCountKind.ZERO or not result.items:
+            await _emit_failed(get_user_safe_message(ErrorCode.NO_MEDIA_FOUND))
             await _purge_discovery_records(
                 job_repo=job_repo,
                 queue=queue,
@@ -201,6 +226,7 @@ async def process_discovery_task(
         )
         return result
     except MediaSaveoError as exc:
+        await _emit_failed(exc.user_message)
         await record_pipeline_outcome(
             getattr(queue, "_redis", None),
             completed=False,
@@ -218,6 +244,7 @@ async def process_discovery_task(
         )
         return None
     except Exception as exc:
+        await _emit_failed(get_user_safe_message(ErrorCode.PROCESSING_FAILED))
         await record_pipeline_outcome(
             getattr(queue, "_redis", None),
             completed=False,

@@ -306,6 +306,11 @@ async def _process_url_intake_impl(
                     )
                 except MediaSaveoError as exc:
                     await _safe_edit_status(status_msg, build_error_card(exc.user_message))
+                except Exception:
+                    await _safe_edit_status(
+                        status_msg,
+                        build_error_card(get_user_safe_message(ErrorCode.PROCESSING_FAILED)),
+                    )
                 return
 
         fmt_kb = await build_format_keyboard(

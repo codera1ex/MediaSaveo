@@ -668,7 +668,7 @@ class FFmpegProcessor:
             in_ws = False
 
         base_name = sanitize_filename(request.title, max_length=80)
-        if needs_jpg_conversion and request.output_kind == OutputKind.IMAGE:
+        if needs_jpg_conversion and request.output_kind in {OutputKind.IMAGE, OutputKind.ALBUM}:
             jpg_path = workspace.safe_path(f"{base_name}_out.jpg")
             output_path = await self._convert_image_to_jpg(
                 input_path=input_path,
@@ -689,9 +689,46 @@ class FFmpegProcessor:
 
         extra_paths: list[Path] = []
         if request.output_kind == OutputKind.ALBUM:
-            extra_paths = sorted(
-                p for p in workspace.path.rglob("*") if p.is_file() and p.resolve() != in_resolved
+            out_resolved = output_path.resolve()
+            skip_exts = {".part", ".tmp", ".json", ".txt", ".log", ".ytdl"}
+            raw_extras = sorted(
+                p
+                for p in workspace.path.rglob("*")
+                if p.is_file()
+                and p.suffix.lower() not in skip_exts
+                and p.resolve() not in {in_resolved, out_resolved}
             )
+            for idx, ep in enumerate(raw_extras, start=1):
+                ep_magic = detect_image_magic(ep)
+                ep_size = ep.stat().st_size
+                if ep_magic is None or ep_size == 0:
+                    continue
+                ep_w, ep_h = _inspect_image_dimensions(ep)
+                ep_oversized = bool(
+                    ep_w
+                    and ep_h
+                    and (
+                        (ep_w + ep_h) > _TELEGRAM_MAX_DIM_SUM
+                        or max(ep_w / ep_h, ep_h / ep_w) > _TELEGRAM_MAX_ASPECT_RATIO
+                    )
+                )
+                if (
+                    ep_magic not in _TELEGRAM_NATIVE_IMAGE_KINDS
+                    or ep_oversized
+                    or ep_size > _TELEGRAM_MAX_PHOTO_BYTES
+                ):
+                    conv_path = workspace.safe_path(f"{base_name}_item_{idx}.jpg")
+                    try:
+                        ep_out = await self._convert_image_to_jpg(
+                            input_path=ep,
+                            output_path=conv_path,
+                            downscale=ep_oversized,
+                        )
+                        extra_paths.append(ep_out)
+                        continue
+                    except MediaSaveoError:
+                        pass
+                extra_paths.append(ep)
 
         return ProcessedOutput(
             file_path=output_path,

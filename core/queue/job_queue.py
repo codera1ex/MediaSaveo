@@ -83,6 +83,7 @@ class DiscoveryTask(BaseModel):
     user_id: int
     chat_id: int
     url: str
+    status_message_id: int = 0
     prefer_audio: bool = False
     attempt: int = Field(default=1, ge=1)
     enqueued_at: float = Field(default_factory=time.time)
