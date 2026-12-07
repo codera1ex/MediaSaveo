@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import mimetypes
+import re
 import shutil
 import struct
 from collections.abc import Awaitable, Callable
@@ -692,11 +693,17 @@ class FFmpegProcessor:
             out_resolved = output_path.resolve()
             skip_exts = {".part", ".tmp", ".json", ".txt", ".log", ".ytdl"}
             raw_extras = sorted(
-                p
-                for p in workspace.path.rglob("*")
-                if p.is_file()
-                and p.suffix.lower() not in skip_exts
-                and p.resolve() not in {in_resolved, out_resolved}
+                (
+                    p
+                    for p in workspace.path.rglob("*")
+                    if p.is_file()
+                    and p.suffix.lower() not in skip_exts
+                    and p.resolve() not in {in_resolved, out_resolved}
+                ),
+                key=lambda p: [
+                    int(part) if part.isdigit() else part.lower()
+                    for part in re.split(r"(\d+)", str(p))
+                ],
             )
             for idx, ep in enumerate(raw_extras, start=1):
                 ep_magic = detect_image_magic(ep)

@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -199,6 +200,7 @@ class GalleryDlAdapter(BaseProviderAdapter):
             raise classified
 
         image_urls: list[str] = []
+        seen_urls: set[str] = set()
         title = "Photo Post"
         try:
             parsed: Any = json.loads(stdout.decode("utf-8"))
@@ -210,7 +212,8 @@ class GalleryDlAdapter(BaseProviderAdapter):
                 # gallery-dl --dump-json emits tuples [type_code, url_or_meta, ...]
                 if isinstance(entry, list) and len(entry) >= 2 and entry[0] == 3:
                     media_url = str(entry[1])
-                    if media_url.startswith(("http://", "https://")):
+                    if media_url.startswith(("http://", "https://")) and media_url not in seen_urls:
+                        seen_urls.add(media_url)
                         image_urls.append(media_url)
                     if len(entry) >= 3 and isinstance(entry[2], dict):
                         meta_title = entry[2].get("title") or entry[2].get("description")
@@ -300,9 +303,15 @@ class GalleryDlAdapter(BaseProviderAdapter):
 
         media_exts = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".webm"}
         all_files = sorted(
-            p
-            for p in workspace_dir.rglob("*")
-            if p.is_file() and p.suffix.lower() not in {".part", ".tmp", ".json", ".txt"}
+            (
+                p
+                for p in workspace_dir.rglob("*")
+                if p.is_file() and p.suffix.lower() not in {".part", ".tmp", ".json", ".txt"}
+            ),
+            key=lambda p: [
+                int(part) if part.isdigit() else part.lower()
+                for part in re.split(r"(\d+)", str(p))
+            ],
         )
         media_files = [p for p in all_files if p.suffix.lower() in media_exts]
         files = media_files or all_files

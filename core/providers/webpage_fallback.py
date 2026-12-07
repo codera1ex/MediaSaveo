@@ -2,6 +2,7 @@
 
 import contextlib
 import html as html_lib
+import json
 import re
 from collections.abc import Awaitable
 from dataclasses import dataclass
@@ -368,6 +369,61 @@ def _unescape_ig_json_url(raw_url: str, *, base_url: str) -> str:
     return urljoin(base_url, cleaned)
 
 
+def _extract_json_object_after_key(text: str, key: str) -> Any | None:
+    """Decode the first JSON object/array following '"key":' in text, if valid."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(rf'"{re.escape(key)}"\s*:\s*', text):
+        start = match.end()
+        if start >= len(text) or text[start] not in "{[":
+            continue
+        with contextlib.suppress(json.JSONDecodeError, ValueError):
+            obj, _end = decoder.raw_decode(text, start)
+            return obj
+    return None
+
+
+def _extract_slide_url_from_ig_node(node: dict[str, Any]) -> str | None:
+    display = node.get("display_url") or node.get("display_src")
+    if isinstance(display, str):
+        return display
+    iv2 = node.get("image_versions2")
+    if isinstance(iv2, dict):
+        candidates = iv2.get("candidates")
+        if (
+            isinstance(candidates, list)
+            and candidates
+            and isinstance(candidates[0], dict)
+        ):
+            cand_url = candidates[0].get("url")
+            if isinstance(cand_url, str):
+                return cand_url
+    return None
+
+
+def _collect_ig_carousel_urls(obj: Any) -> list[str]:
+    """Collect ordered slide image URLs from edge_sidecar_to_children or carousel_media."""
+    urls: list[str] = []
+    if isinstance(obj, dict):
+        edges = obj.get("edges")
+        if isinstance(edges, list):
+            for edge in edges:
+                if not isinstance(edge, dict):
+                    continue
+                raw_node = edge.get("node")
+                node: dict[str, Any] = raw_node if isinstance(raw_node, dict) else edge
+                slide_url = _extract_slide_url_from_ig_node(node)
+                if slide_url is not None:
+                    urls.append(slide_url)
+    elif isinstance(obj, list):
+        for item in obj:
+            if not isinstance(item, dict):
+                continue
+            slide_url = _extract_slide_url_from_ig_node(item)
+            if slide_url is not None:
+                urls.append(slide_url)
+    return urls
+
+
 def extract_instagram_embed_media(html_text: str, *, base_url: str) -> ExtractedWebMedia | None:
     """Extract photo/carousel/video media from Instagram post or embed HTML."""
     meta_media = extract_webpage_media_metadata(html_text, base_url=base_url)
@@ -401,22 +457,39 @@ def extract_instagram_embed_media(html_text: str, *, base_url: str) -> Extracted
         seen.add(candidate)
         image_urls.append(candidate)
 
-    # 1. EmbeddedMediaImage tags in /embed/captioned/ and /embed/
+    # 1. EmbeddedMediaImage tags in /embed/captioned/ and /embed/ (scoped to this post)
     for src, cls, alt in parser.img_tags:
         if "EmbeddedMediaImage" in cls or "embeddedmediaimage" in cls.lower():
             _add_image(src, alt=alt)
 
-    # 2. Inline JSON display_url / display_src (carousels and photo posts)
-    for match in _IG_DISPLAY_JSON_RE.findall(normalized_html):
-        _add_image(match)
+    # 2. Scoped carousel JSON (edge_sidecar_to_children / carousel_media) for this post
+    carousel_found = False
+    for key in ("edge_sidecar_to_children", "carousel_media"):
+        carousel_obj = _extract_json_object_after_key(normalized_html, key)
+        if carousel_obj is not None:
+            for slide_url in _collect_ig_carousel_urls(carousel_obj):
+                _add_image(slide_url)
+                carousel_found = True
 
-    # 3. Remaining Instagram CDN <img> tags (excluding avatars/sprites)
-    for src, _cls, alt in parser.img_tags:
-        lower_src = src.lower()
-        if "cdninstagram.com" in lower_src or "fbcdn.net" in lower_src:
-            _add_image(src, alt=alt)
+    # 3. Inline JSON display_url / display_src (only when no scoped carousel JSON was found,
+    #    and stripped of other-account timeline/related sections)
+    if not carousel_found:
+        scoped_html = re.split(
+            r'"(?:edge_owner_to_timeline_media|edge_related_profiles|related_media|more_posts)"\s*:',
+            normalized_html,
+            maxsplit=1,
+        )[0]
+        for match in _IG_DISPLAY_JSON_RE.findall(scoped_html):
+            _add_image(match)
 
-    # 4. Meta image tags fallback
+    # 4. Remaining Instagram CDN <img> tags fallback (only if still empty, avoiding unrelated grids)
+    if not image_urls:
+        for src, _cls, alt in parser.img_tags:
+            lower_src = src.lower()
+            if "cdninstagram.com" in lower_src or "fbcdn.net" in lower_src:
+                _add_image(src, alt=alt)
+
+    # 5. Meta image tags fallback
     if not image_urls and meta_media.image_url and _is_instagram_media_asset(meta_media.image_url):
         _add_image(meta_media.image_url)
 

@@ -23,7 +23,10 @@ from core.processing.ffmpeg_processor import FFmpegProcessor
 from core.processing.workspace import JobWorkspace
 from core.providers.direct_media_adapter import DirectMediaAdapter
 from core.providers.gallery_adapter import GalleryDlAdapter
-from core.providers.webpage_fallback import discover_webpage_fallback
+from core.providers.webpage_fallback import (
+    discover_webpage_fallback,
+    extract_instagram_embed_media,
+)
 from core.queue.job_queue import DiscoveryTask, ProgressEvent
 from workers.discovery_worker import process_discovery_task
 
@@ -202,7 +205,7 @@ async def test_ineligible_discovery_emits_terminal_failed_and_clears_wait_card()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("slide_count", [5, 10, 12])
+@pytest.mark.parametrize("slide_count", [3, 5, 10, 12])
 async def test_webpage_fallback_multi_photo_carousel_downloads_and_delivers_all(
     slide_count: int,
     tmp_path: Path,
@@ -292,4 +295,43 @@ async def test_webpage_fallback_multi_photo_carousel_downloads_and_delivers_all(
                 assert delivered_counts == [slide_count]
             else:
                 assert delivered_counts == [10, slide_count - 10]
+
+
+def test_instagram_embed_scopes_to_single_post_and_ignores_other_account_posts() -> None:
+    """Only slides from the submitted post's carousel are extracted in order."""
+    sidecar_payload = {
+        "edge_sidecar_to_children": {
+            "edges": [
+                {"node": {"display_url": "https://scontent.cdninstagram.com/post_slide_1.jpg"}},
+                {"node": {"display_url": "https://scontent.cdninstagram.com/post_slide_2.jpg"}},
+                {"node": {"display_url": "https://scontent.cdninstagram.com/post_slide_3.jpg"}},
+                # Duplicate should be ignored
+                {"node": {"display_url": "https://scontent.cdninstagram.com/post_slide_2.jpg"}},
+            ]
+        },
+        "edge_owner_to_timeline_media": {
+            "edges": [
+                {"node": {"display_url": "https://scontent.cdninstagram.com/other_post_99.jpg"}},
+            ]
+        },
+    }
+    html = (
+        "<html><body>"
+        '<img class="EmbeddedMediaImage" '
+        'src="https://scontent.cdninstagram.com/post_slide_1.jpg" />'
+        '<img src="https://scontent.cdninstagram.com/unrelated_grid_thumb.jpg" />'
+        f"<script>window.__DATA__ = {json.dumps(sidecar_payload)};</script>"
+        "</body></html>"
+    )
+    extracted = extract_instagram_embed_media(
+        html,
+        base_url="https://www.instagram.com/p/Scoped3/",
+    )
+    assert extracted is not None
+    assert extracted.image_urls == (
+        "https://scontent.cdninstagram.com/post_slide_1.jpg",
+        "https://scontent.cdninstagram.com/post_slide_2.jpg",
+        "https://scontent.cdninstagram.com/post_slide_3.jpg",
+    )
+
 
